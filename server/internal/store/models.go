@@ -222,7 +222,7 @@ type Log struct {
 	LineURL          *string  `gorm:"column:line_url"`
 	Via              *string  `gorm:"column:via"`
 	KeyID            *int64   `gorm:"column:key_id"`
-	Protocol         *string  `gorm:"column:protocol"` // openai|anthropic（入站）
+	Protocol         *string  `gorm:"column:protocol"` // openai|anthropic|gemini（入站）
 	Model            *string  `gorm:"column:model"`
 	UpstreamModel    *string  `gorm:"column:upstream_model"`
 	StatusCode       *int     `gorm:"column:status_code"`

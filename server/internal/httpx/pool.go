@@ -29,6 +29,17 @@ func UpstreamEndpointBare(baseURL, path string) string {
 	return strings.TrimSuffix(baseURL, "/") + path
 }
 
+// GeminiEndpoint 保留线路路径前缀，以请求版本拼接 Gemini 模型方法。
+func GeminiEndpoint(baseURL, version, model, action string) string {
+	base := strings.TrimRight(baseURL, "/")
+	base = strings.TrimSuffix(strings.TrimSuffix(base, "/v1"), "/v1beta")
+	target := UpstreamEndpointBare(base, "/"+version+"/models/"+url.PathEscape(model)+":"+action)
+	if action == "streamGenerateContent" {
+		target += "?alt=sse"
+	}
+	return target
+}
+
 // Pool 按代理 URL 复用的 HTTP 客户端池（"" = 直连）
 type Pool struct {
 	mu                    sync.Mutex
@@ -71,7 +82,19 @@ func (p *Pool) Get(proxyURL string) (*http.Client, error) {
 		}
 		transport.Proxy = http.ProxyURL(u)
 	}
-	cl := &http.Client{Transport: transport}
+	cl := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			origin := via[0].URL
+			if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+				req.Header.Del("x-goog-api-key")
+			}
+			return nil
+		},
+	}
 	p.clients[proxyURL] = cl
 	return cl, nil
 }

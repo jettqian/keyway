@@ -9,8 +9,8 @@
 
 ## 核心特性
 
-- **统一端点**：OpenAI / Anthropic 兼容协议（含 OpenAI Responses API），Claude Code /
-  Codex / opencode / Cline 直连
+- **统一端点**：OpenAI / Anthropic 兼容协议（含 OpenAI Responses API）及 Gemini 原生生成，
+  Claude Code / Codex / Gemini CLI / opencode / Cline 直连
 - **多租户 BYOK**：上游密钥独立成池，渠道自由组合（≤5 key/渠道），429/402 限额自动轮换
 - **多线路优选**：每渠道 ≤5 base_url，线路×路径探测优选，故障自动降级
 - **出站代理**：个人代理 + 管理员公共代理池（按渠道 opt-in，流量统计）
@@ -128,6 +128,15 @@ wire_api = "responses"            # 默认值
 # 任意 OpenAI 兼容客户端 / SDK（或临时会话用环境变量）
 export OPENAI_BASE_URL=https://your-domain/v1
 export OPENAI_API_KEY=sk-keyway-...
+```
+
+Gemini CLI 选择「Gemini API Key」认证，将以下变量写入 `~/.gemini/.env`，权限设为
+`600`。Keyway 渠道使用透明转发，添加所选模型，并填写供应商的 Gemini 原生线路地址。
+
+```dotenv
+GOOGLE_GEMINI_BASE_URL=https://your-domain
+GEMINI_API_KEY=sk-keyway-...
+GEMINI_MODEL=gemini-4-carbon
 ```
 
 ## 目录结构

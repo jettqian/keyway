@@ -79,14 +79,22 @@ func withoutChatGPTKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChann
 
 // TokenAuth 网关令牌鉴权（Bearer / x-api-key 双兼容）
 func (s *Server) TokenAuth() gin.HandlerFunc {
+	return s.tokenAuth("openai", "x-api-key")
+}
+
+func (s *Server) GeminiTokenAuth() gin.HandlerFunc {
+	return s.tokenAuth("gemini", "x-goog-api-key")
+}
+
+func (s *Server) tokenAuth(protocol, keyHeader string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		raw := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
 		if raw == "" {
-			raw = c.GetHeader("x-api-key")
+			raw = c.GetHeader(keyHeader)
 		}
 		tok, user, err := s.Auth.AuthenticateGatewayToken(raw)
 		if err != nil {
-			respondOpenAIError(c, http.StatusUnauthorized, err.Error())
+			respondProtocolError(c, protocol, http.StatusUnauthorized, err.Error())
 			c.Abort()
 			return
 		}

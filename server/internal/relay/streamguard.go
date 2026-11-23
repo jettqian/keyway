@@ -34,6 +34,7 @@ const (
 	dialectChat      streamDialect = "chat"      // openai 型渠道 /chat/completions 上游
 	dialectResponses streamDialect = "responses" // openai 型渠道 /responses 上游
 	dialectAnthropic streamDialect = "anthropic" // anthropic 型渠道 /messages 上游
+	dialectGemini    streamDialect = "gemini"    // Gemini /models/{model}:streamGenerateContent 上游
 )
 
 // sseFrameKind 单个 SSE 数据帧的分类
@@ -52,17 +53,36 @@ func classifyDataLine(dialect streamDialect, line []byte) sseFrameKind {
 	if len(payload) == 0 {
 		return frameData
 	}
-	if dialect == dialectChat && bytes.Equal(payload, []byte("[DONE]")) {
+	if (dialect == dialectChat || dialect == dialectGemini) && bytes.Equal(payload, []byte("[DONE]")) {
 		return frameTerminal
 	}
 	var probe struct {
-		Type  string          `json:"type"`
-		Error json.RawMessage `json:"error"`
+		Type       string          `json:"type"`
+		Error      json.RawMessage `json:"error"`
+		Candidates []struct {
+			FinishReason string `json:"finishReason"`
+		} `json:"candidates"`
+		PromptFeedback *struct {
+			BlockReason string `json:"blockReason"`
+		} `json:"promptFeedback"`
 	}
 	if err := json.Unmarshal(payload, &probe); err != nil {
 		return frameData
 	}
 	switch dialect {
+	case dialectGemini:
+		if probe.Type == "error" || (len(probe.Error) > 2 && !bytes.Equal(probe.Error, []byte("null"))) {
+			return frameError
+		}
+		for _, candidate := range probe.Candidates {
+			if candidate.FinishReason != "" && candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
+				return frameTerminal
+			}
+		}
+		if probe.PromptFeedback != nil && probe.PromptFeedback.BlockReason != "" &&
+			probe.PromptFeedback.BlockReason != "BLOCK_REASON_UNSPECIFIED" {
+			return frameTerminal
+		}
 	case dialectAnthropic:
 		switch probe.Type {
 		case "message_stop":

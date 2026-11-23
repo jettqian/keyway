@@ -1,6 +1,8 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.79（与 PRD v1.5.83 对应；**渠道出站策略**——channels 新增 `proxy_policy`
+- 版本：v1.80（与 PRD v1.5.84 对应；**Gemini CLI 接入**——新增 `/v1`、`/v1beta` 的
+  原生模型方法，沿用透明转发、网关令牌路由及流式检测，详见 §7）；
+  前版 v1.79（与 PRD v1.5.83 对应；**渠道出站策略**——channels 新增 `proxy_policy`
   列（`auto` 直连优先 / `proxy_first` 代理优先直连兜底 / `proxy_only` 仅代理），
   `proxyman.Paths` 按策略展开路径集合，relay 与 probe 共用；仅代理未配任何代理时
   API 校验拒绝；详见 §5.4）；
@@ -1129,6 +1131,14 @@ flowchart TD
 和必要的模型映射。只有渠道高级设置选择 `convert` 时，才使用 `channels.type` 选择跨协议
 转换器；`channels.type` 仅在该模式下必填（其余存储为空，对路由无影响）。模型列表属于渠道
 基础配置，协议类型不出现在模型管理页和预制模板页。
+
+Gemini 原生入站注册 `POST /v1{beta}/models/{model}:{action}`，允许 `generateContent`、
+`streamGenerateContent`（SSE）和 `countTokens`。Gemini CLI 以 `x-goog-api-key` 传网关
+令牌。relay 按 URL 模型名解析令牌范围与透明转发渠道，拼接线路前缀、入站版本、映射后的
+模型和方法，替换鉴权头后直接发送请求体。重用线路与密钥轮换、熔断和代理流量统计。
+流式检测以候选的 `finishReason` 或明确的 `promptFeedback.blockReason` 为结束信号，
+识别顶层错误事件。日志从 `usageMetadata` 读取用量，思考令牌计入输出，用缓存命中量
+区分输入计费档。透明转发渠道探测 `gemini-*` 模型时优先使用原生流式方法。
 
 ### 7.1 请求字段映射（OI→AN）
 

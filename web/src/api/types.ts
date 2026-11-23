@@ -123,7 +123,7 @@ export interface LogEntry {
   lineUrl: string
   via: string
   keyId: number
-  protocol: 'openai' | 'anthropic'
+  protocol: 'openai' | 'anthropic' | 'gemini'
   model: string
   upstreamModel: string
   statusCode: number

@@ -338,12 +338,17 @@ func probeShapes(ch *store.Channel, model string) []string {
 	if strings.HasPrefix(model, "claude") {
 		return []string{"anthropic", "openai-responses", "openai"}
 	}
+	if strings.HasPrefix(model, "gemini-") {
+		return []string{"gemini", "openai-responses", "openai", "anthropic"}
+	}
 	return []string{"openai-responses", "openai", "anthropic"}
 }
 
 // shapeLabel 形态的展示名（错误信息与结果摘要用端点路径更直观）
 func shapeLabel(shape string) string {
 	switch shape {
+	case "gemini":
+		return "/v1beta/models/{model}:streamGenerateContent"
 	case "anthropic":
 		return "/v1/messages"
 	case "openai-responses":
@@ -405,7 +410,9 @@ func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlai
 
 	var body []byte
 	var path string
-	if shape == "anthropic" {
+	if shape == "gemini" {
+		body = []byte(`{"contents":[{"parts":[{"text":"ping"}]}],"generationConfig":{"maxOutputTokens":8}}`)
+	} else if shape == "anthropic" {
 		path = "/messages"
 		body, _ = json.Marshal(map[string]any{
 			"model":      model,
@@ -436,7 +443,9 @@ func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlai
 	}
 	// chatgpt 后端端点无 /v1 段（accountID 非空即 chatgpt 密钥探测），纯追加拼接
 	var target string
-	if accountID != "" {
+	if shape == "gemini" {
+		target = httpx.GeminiEndpoint(line, "v1beta", model, "streamGenerateContent")
+	} else if accountID != "" {
 		target = httpx.UpstreamEndpointBare(line, path)
 	} else {
 		target = httpx.UpstreamEndpoint(line, path)
@@ -449,7 +458,9 @@ func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlai
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	if shape == "anthropic" {
+	if shape == "gemini" {
+		req.Header.Set("x-goog-api-key", keyPlain)
+	} else if shape == "anthropic" {
 		req.Header.Set("x-api-key", keyPlain)
 		req.Header.Set("anthropic-version", "2023-06-01")
 	} else {

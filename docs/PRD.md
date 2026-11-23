@@ -1,12 +1,15 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.83
-- 日期：2026-11-02
+- 版本：v1.5.84
+- 日期：2026-11-23
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
-  统一且永久不变的 OpenAI/Anthropic 兼容端点。
+  统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.84：**Gemini CLI 接入**（§5.6.1、§7.1、A35）——支持 Gemini 原生生成、SSE 流式
+>   生成及令牌计数。透明转发渠道可直接接入 YesCode 等 Gemini API 供应商，复用网关
+>   令牌范围、线路优选、熔断与用量统计。
 > - v1.5.83：**渠道出站策略**（FR-P5，§5.7/§5.10）——渠道新增 `proxy_policy` 字段：
 >   `auto`（默认，直连优先，历史行为）/ `proxy_first`（代理优先，直连兜底）/
 >   `proxy_only`（仅代理，直连不参与尝试；未配任何代理时校验拒绝保存）。动机：公共
@@ -1074,6 +1077,10 @@ US13 统一管理模型（P7）
 默认情况下 Keyway 只做透明转发：保留入站协议和报文结构，仅替换目标线路、鉴权信息及
 必要的模型映射。此模式下用户不需要关注协议类型。
 
+Gemini CLI 使用原生协议，经透明转发渠道转发。按 URL 中的模型名路由，保留工具调用、
+思考签名和生成参数。使用 YesCode 时，线路须填写对应密钥的 Gemini 专用地址，例如
+`https://co.yes.vg/team/gemini` 或 `https://co.yes.vg/gemini`。
+
 只有在渠道高级设置中选择 `convert` 时，网关才根据渠道的 OpenAI/Anthropic 类型重建请求、
 响应、SSE 事件和工具调用；**目标协议选项也仅在该模式下出现并必填**。协议类型是转换器的
 内部输入，不是模型管理页、预制模板页或透明转发渠道的配置项；同协议渠道不需要启用转换。
@@ -1396,10 +1403,13 @@ HTTP 状态码上：200 = 成功 → 不换 key、不换渠道、还把渠道×�
 | GET /v1/models | OpenAI + Anthropic | 按 Accept/路径风格返回用户模型并集；根路径等价 |
 | POST /v1/messages | Anthropic | 含流式；Claude Code 直接可用；根路径等价 |
 | POST /v1/messages/count_tokens | Anthropic | 本地近似估算（无需上游）；根路径等价 |
+| POST /v1{beta}/models/{model}:generateContent | Gemini | 原生生成 |
+| POST /v1{beta}/models/{model}:streamGenerateContent | Gemini | SSE 流式生成（`alt=sse`） |
+| POST /v1{beta}/models/{model}:countTokens | Gemini | 上游原生令牌计数 |
 | GET /oauth/feishu/callback | — | 飞书 OAuth 回调 |
 
-所有 `/v1/*` 端点同时在根路径注册（`/v1/chat/completions` ≡ `/chat/completions` 等），
-客户端 base_url 带不带 `/v1` 均可直连。
+OpenAI 和 Anthropic 端点同时在根路径注册（`/v1/chat/completions` ≡ `/chat/completions` 等）。
+Gemini CLI 的 base URL 填网关根地址，由 SDK 拼接 `/v1beta` 或 `/v1`。
 
 ### 7.2 出站（渠道类型）
 
@@ -1409,10 +1419,11 @@ HTTP 状态码上：200 = 成功 → 不换 key、不换渠道、还把渠道×�
   `https://chatgpt.com/backend-api/codex`，绑 chatgpt 密钥）走 /v1/responses，
   仅注入功能必需项（见 FR-K11）
 - `anthropic`：POST {线路}/v1/messages，透传 anthropic-version
+- Gemini 透明转发：沿用入站 API 版本和方法，以 `x-goog-api-key` 注入渠道密钥。
 
 ### 7.3 错误契约
 
-- 网关鉴权失败：401，OpenAI 错误结构
+- 网关鉴权失败：401；Gemini 入站返回 Gemini 错误结构，其余沿用 OpenAI 错误结构
 - 模型无命中：404，message 明确提示"model X 未命中任何渠道，请到控制台配置"
 - 上游错误：**原样透传状态码与 body**（Agent 能看到真实 429/5xx；渠道内换 key/线路
   成功时则正常完成请求）；429/503 透传上游 `Retry-After` 头；JSON 错误体的 message
@@ -1524,6 +1535,7 @@ settings(key, value)        -- 注册策略、保留期、探测频率、飞书 
 | A32 | 新模型通知 | 管理员往模型目录新增模型后，用户在任意页面右上角铃铛出现红点；点开面板列出该模型并「去添加」直达模型目录 Tab，红点随即消失；把模型添加到渠道后红点与模型页提示不再出现；目录再次新增另一模型时红点重现 |
 | A33 | 费用人民币展示 | 统计页与管理员用量看板出现 USD/CNY 切换且选择刷新后保持（localStorage）；切到 CNY 后统计汇总/分组表/日志列表费用估算以 ¥ 显示、数值≈美元值×当前生效汇率，悬停提示折算汇率/来源/更新时间；价目单价与导出 CSV 保持美元；汇率接口不可达或未就绪时费用回退美元显示 |
 | A34 | ChatGPT 账号登录 | 登录向导发起后浏览器打开 auth.openai.com 授权页；登录完成后把回调 URL（即使页面报错）粘贴回控制台即创建 kind=chatgpt 密钥（列表显示账号 plan 与令牌过期时间，不回显任何令牌）；该密钥绑入 openai 型渠道（base_url=chatgpt 后端）后 Codex 客户端经 /v1/responses 正常对话，消耗订阅额度；剩余有效期不足自动刷新且刷新后后续请求无需人工干预；令牌彻底失效时客户端收到明确 401 文案；含该密钥的渠道不触发自动线路预热，「逐密钥测试」可验证连通；把该密钥绑到非 ChatGPT 后端线路或与常规密钥混绑时保存被拒；令牌刷新失败时错误记在密钥上、退避期内不重复请求令牌端点；config 完整导出不含 ChatGPT 令牌，导入时跳过 chatgpt 条目并提示重新登录 |
+| A35 | Gemini CLI 接入 | 使用限定渠道和模型的 Keyway 令牌发起原生 SSE 生成请求，命中绑定渠道并返回原生响应；生成与令牌计数请求保留原生请求体；范围外模型返回 404；用量日志记录渠道、模型，以及上游提供的缓存和输出令牌。 |
 
 ## 10. 里程碑
 

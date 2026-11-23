@@ -39,7 +39,7 @@ func (s *Server) HandleOpenAIChat(c *gin.Context) {
 		respondOpenAIError(c, http.StatusBadRequest, "请求体不是合法的 OpenAI JSON："+err.Error())
 		return
 	}
-	s.relay(c, "openai", req.Model, body, &req)
+	s.relay(c, "openai", req.Model, body, geminiEndpoint{})
 }
 
 // HandleOpenAIPassthrough POST /v1/completions、/v1/embeddings（仅 openai 型渠道）
@@ -364,7 +364,7 @@ func (s *Server) HandleAnthropicMessages(c *gin.Context) {
 		respondAnthropicError(c, http.StatusBadRequest, "请求体不是合法的 Anthropic JSON："+err.Error())
 		return
 	}
-	s.relay(c, "anthropic", req.Model, body, &req)
+	s.relay(c, "anthropic", req.Model, body, geminiEndpoint{})
 }
 
 // HandleAnthropicCountTokens POST /v1/messages/count_tokens（本地估算）
@@ -426,7 +426,7 @@ func (s *Server) HandleModels(c *gin.Context) {
 
 // ---------- 核心管线 ----------
 
-func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, _ any) {
+func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, gemini geminiEndpoint) {
 	token, user := ctxTokenUser(c)
 
 	matched, defaults, err := s.Routing.Resolve(user.ID, model, token.RouteFilter(), deref(token.ModelScope))
@@ -434,8 +434,11 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, _ 
 		respondProtocolError(c, inbound, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// chat/messages 端点 ChatGPT 后端不支持（responses-only，FR-K11）：只用常规密钥
+	// ChatGPT 后端仅支持 responses，其余端点只用常规密钥
 	matched, defaults = withoutChatGPTKeys(matched), withoutChatGPTKeys(defaults)
+	if inbound == "gemini" {
+		matched, defaults = geminiChannels(matched), geminiChannels(defaults)
+	}
 	if len(matched) == 0 && len(defaults) == 0 {
 		respondProtocolError(c, inbound, http.StatusNotFound,
 			fmt.Sprintf("model %s 未命中任何渠道，请到控制台配置或设置默认渠道", model))
@@ -449,6 +452,10 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, _ 
 		attempts = s.plan(matched, defaults, model, nil)
 	}
 	reqStart := time.Now()
+	stream := gemini.stream()
+	if inbound != "gemini" {
+		stream = requestWantsStream(rawBody)
+	}
 	c.Set(ctxEffortKey, reasoningEffortOf(inbound, rawBody))
 	var (
 		lastStatus     int
@@ -485,13 +492,12 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, _ 
 		}
 		a.request = c.Request
 		upstreamModel := mapModel(a.rc.Channel, model)
-		sendBody, targetURL, dropped, cross, err := s.buildUpstreamRequest(inbound, a.protocol, rawBody, a, upstreamModel)
+		sendBody, targetURL, dropped, cross, err := s.buildUpstreamRequest(inbound, a.protocol, rawBody, a, upstreamModel, gemini)
 		if err != nil {
 			respondProtocolError(c, inbound, http.StatusBadRequest, err.Error())
 			return
 		}
 
-		stream := s.requestWantsStream(inbound, rawBody)
 		resp, _, err := s.sendUpstream(a, "POST", targetURL, sendBody, stream)
 		if err != nil {
 			lastErr = err.Error()
@@ -554,13 +560,15 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, _ 
 
 		// 流式：先窥探首帧再提交（FR-SG2）——首帧错误/超时/零数据终止按上游
 		// 失败换下一组合，未向客户端写出任何字节（无损切换）
-		if stream {
+		if stream && (inbound != "gemini" || resp.StatusCode < 400) {
 			if len(dropped) > 0 {
 				c.Header("X-Keyway-Dropped", strings.Join(dropped, ","))
 			}
 			dialect := dialectChat
 			if a.protocol == "anthropic" {
 				dialect = dialectAnthropic
+			} else if a.protocol == "gemini" {
+				dialect = dialectGemini
 			}
 			promptEst := estimateRequestTokens(inbound, rawBody)
 			u, ttft, total, fate, summary, committed := s.streamResponse(c, a, inbound, resp, reqStart, promptEst, dialect)
@@ -614,7 +622,11 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, _ 
 }
 
 // buildUpstreamRequest 按入站协议与渠道类型组装上游请求体
-func (s *Server) buildUpstreamRequest(inbound, channelType string, rawBody []byte, a attempt, upstreamModel string) (sendBody []byte, targetURL string, dropped []string, crossConvert bool, err error) {
+func (s *Server) buildUpstreamRequest(inbound, channelType string, rawBody []byte, a attempt, upstreamModel string, gemini geminiEndpoint) (sendBody []byte, targetURL string, dropped []string, crossConvert bool, err error) {
+	if inbound == "gemini" {
+		target, err := gemini.url(a.lineURL, upstreamModel)
+		return rawBody, target, nil, false, err
+	}
 	if inbound == "openai" {
 		if channelType == "openai" {
 			m := map[string]any{}
@@ -735,7 +747,9 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Del("Authorization")
 		req.Header.Del("x-api-key")
-		if protocol == "anthropic" {
+		if protocol == "gemini" {
+			req.Header.Set("x-goog-api-key", token)
+		} else if protocol == "anthropic" {
 			req.Header.Set("x-api-key", token)
 			if req.Header.Get("anthropic-version") == "" {
 				req.Header.Set("anthropic-version", "2023-06-01")
@@ -795,7 +809,7 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 func copyForwardHeaders(dst, src http.Header) {
 	for name, values := range src {
 		lower := strings.ToLower(name)
-		if lower == "authorization" || lower == "x-api-key" || lower == "host" ||
+		if lower == "authorization" || lower == "x-api-key" || lower == "x-goog-api-key" || lower == "host" ||
 			lower == "content-length" || lower == "connection" || lower == "accept-encoding" {
 			continue
 		}
@@ -1185,7 +1199,7 @@ func (s *Server) submitLogWithError(c *gin.Context, a attempt, inbound, model, u
 	s.Logs.Submit(l)
 }
 
-func (s *Server) requestWantsStream(inbound string, rawBody []byte) bool {
+func requestWantsStream(rawBody []byte) bool {
 	var probe struct {
 		Stream bool `json:"stream"`
 	}
@@ -1241,17 +1255,21 @@ func reasoningEffortOf(inbound string, rawBody []byte) string {
 }
 
 func readBody(c *gin.Context, limitMB int) []byte {
+	return readProtocolBody(c, limitMB, "openai")
+}
+
+func readProtocolBody(c *gin.Context, limitMB int, protocol string) []byte {
 	if limitMB <= 0 {
 		limitMB = 50
 	}
 	limit := int64(limitMB) << 20
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, limit+1))
 	if err != nil {
-		respondOpenAIError(c, http.StatusBadRequest, "读取请求体失败")
+		respondProtocolError(c, protocol, http.StatusBadRequest, "读取请求体失败")
 		return nil
 	}
 	if int64(len(body)) > limit {
-		respondOpenAIError(c, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
+		respondProtocolError(c, protocol, http.StatusRequestEntityTooLarge, "请求体超过大小限制")
 		return nil
 	}
 	return body
@@ -1323,6 +1341,10 @@ func respondAnthropicError(c *gin.Context, status int, msg string) {
 }
 
 func respondProtocolError(c *gin.Context, inbound string, status int, msg string) {
+	if inbound == "gemini" {
+		respondGeminiError(c, status, msg)
+		return
+	}
 	if inbound == "anthropic" {
 		respondAnthropicError(c, status, msg)
 		return
@@ -1362,6 +1384,14 @@ func sniffUsage(u convert.Usage, data []byte) convert.Usage {
 	payload := data
 	if s := strings.TrimSpace(string(data)); strings.HasPrefix(s, "data:") {
 		payload = []byte(strings.TrimSpace(strings.TrimPrefix(s, "data:")))
+	}
+	if bytes.Contains(payload, []byte(`"usageMetadata"`)) {
+		var gemini struct {
+			Usage *geminiUsage `json:"usageMetadata"`
+		}
+		if json.Unmarshal(payload, &gemini) == nil && gemini.Usage != nil {
+			return mergeUsage(u, gemini.Usage.normalized())
+		}
 	}
 	if !bytes.Contains(payload, []byte(`"usage"`)) {
 		return u

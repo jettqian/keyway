@@ -121,6 +121,9 @@ func buildApp(cfg config.Config) (*app, error) {
 	}
 	registerRelay(r.Group("/v1", relaySvc.TokenAuth()))
 	registerRelay(r.Group("", relaySvc.TokenAuth()))
+	for _, version := range []string{"v1", "v1beta"} {
+		r.POST("/"+version+"/models/:operation", relaySvc.GeminiTokenAuth(), relaySvc.HandleGemini(version))
+	}
 
 	apiGroup := r.Group("/api")
 	apiSvc.RegisterAuthRoutes(apiGroup)
