@@ -114,6 +114,7 @@ func buildApp(cfg config.Config) (*app, error) {
 		g.POST("/chat/completions", relaySvc.HandleOpenAIChat)
 		g.POST("/completions", relaySvc.HandleOpenAIPassthrough("/completions"))
 		g.POST("/embeddings", relaySvc.HandleOpenAIPassthrough("/embeddings"))
+		g.POST("/images/generations", relaySvc.HandleOpenAIPassthrough("/images/generations"))
 		g.POST("/responses", relaySvc.HandleOpenAIResponses)
 		g.GET("/models", relaySvc.HandleModels)
 		g.POST("/messages", relaySvc.HandleAnthropicMessages)

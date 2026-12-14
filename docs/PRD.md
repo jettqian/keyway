@@ -1,12 +1,16 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.84
-- 日期：2026-11-23
+- 版本：v1.5.85
+- 日期：2026-12-14
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.85：**图片生成透传**（§7.1/§7.2）——新增 `POST /v1/images/generations`（根路径
+>   等价），沿用 completions/embeddings 透传管线（仅 openai 型渠道，模型名映射、线路
+>   优选、熔断与日志一致）。动机：上游生图模型（如 gemini-nano-banana-3）只接受该
+>   端点，网关缺路由时客户端只能拿到 404
 > - v1.5.84：**Gemini CLI 接入**（§5.6.1、§7.1、A35）——支持 Gemini 原生生成、SSE 流式
 >   生成及令牌计数。透明转发渠道可直接接入 YesCode 等 Gemini API 供应商，复用网关
 >   令牌范围、线路优选、熔断与用量统计。
@@ -1399,6 +1403,7 @@ HTTP 状态码上：200 = 成功 → 不换 key、不换渠道、还把渠道×�
 | POST /v1/chat/completions | OpenAI | 含流式；根路径 `/chat/completions` 等价 |
 | POST /v1/completions | OpenAI | 透传（openai 型出站）；根路径等价 |
 | POST /v1/embeddings | OpenAI | 透传（openai 型出站）；根路径等价 |
+| POST /v1/images/generations | OpenAI | 图片生成透传（openai 型出站，非流式）；根路径等价 |
 | POST /v1/responses | OpenAI | Responses API 透传（Codex 默认协议；openai 型出站，流式逐块回写）；根路径等价 |
 | GET /v1/models | OpenAI + Anthropic | 按 Accept/路径风格返回用户模型并集；根路径等价 |
 | POST /v1/messages | Anthropic | 含流式；Claude Code 直接可用；根路径等价 |
@@ -1414,7 +1419,7 @@ Gemini CLI 的 base URL 填网关根地址，由 SDK 拼接 `/v1beta` 或 `/v1`�
 ### 7.2 出站（渠道类型）
 
 - `openai`：POST {线路}/v1/chat/completions、/v1/responses、/v1/completions、
-  /v1/embeddings（线路 = base_urls 优选所得，密钥 = key_ids 优选所得；
+  /v1/embeddings、/v1/images/generations（线路 = base_urls 优选所得，密钥 = key_ids 优选所得；
   base_url 已以 /v1 结尾时不再重复拼接）；ChatGPT 后端渠道（base_url=
   `https://chatgpt.com/backend-api/codex`，绑 chatgpt 密钥）走 /v1/responses，
   仅注入功能必需项（见 FR-K11）

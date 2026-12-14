@@ -1,6 +1,8 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.80（与 PRD v1.5.84 对应；**Gemini CLI 接入**——新增 `/v1`、`/v1beta` 的
+- 版本：v1.81（与 PRD v1.5.85 对应；**图片生成透传**——`registerRelay` 新增
+  `/images/generations`，复用 `HandleOpenAIPassthrough`，无流式与用量解析）；
+  前版 v1.80（与 PRD v1.5.84 对应；**Gemini CLI 接入**——新增 `/v1`、`/v1beta` 的
   原生模型方法，沿用透明转发、网关令牌路由及流式检测，详见 §7）；
   前版 v1.79（与 PRD v1.5.83 对应；**渠道出站策略**——channels 新增 `proxy_policy`
   列（`auto` 直连优先 / `proxy_first` 代理优先直连兜底 / `proxy_only` 仅代理），
@@ -1610,7 +1612,8 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
 
 ### 11.2 中转 `/v1`（令牌鉴权）
 
-按 PRD §7.1：`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、`/responses`
+按 PRD §7.1：`/v1/chat/completions`、`/v1/completions`、`/v1/embeddings`、
+`/v1/images/generations`、`/responses`
 （Responses API 透传）、`/v1/models`（OpenAI+Anthropic 双格式）、`/v1/messages`、
 `/v1/messages/count_tokens`。
 全部端点在根路径注册等价别名（`registerRelay` 同时挂 `/v1` 组与根组），客户端 base_url

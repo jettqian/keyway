@@ -42,7 +42,7 @@ func (s *Server) HandleOpenAIChat(c *gin.Context) {
 	s.relay(c, "openai", req.Model, body, geminiEndpoint{})
 }
 
-// HandleOpenAIPassthrough POST /v1/completions、/v1/embeddings（仅 openai 型渠道）
+// HandleOpenAIPassthrough POST /v1/completions、/v1/embeddings、/v1/images/generations（仅 openai 型渠道）
 func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		body := readBody(c, s.Cfg.BodyLimitMB)
@@ -131,7 +131,7 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 				recorded[rc.Channel.ID] = true
 			}
 		}
-		respondOpenAIError(c, http.StatusBadGateway, "无可用上游（completions/embeddings 仅支持 openai 型渠道）")
+		respondOpenAIError(c, http.StatusBadGateway, "无可用上游（completions/embeddings/images 仅支持 openai 型渠道）")
 	}
 }
 
