@@ -207,13 +207,6 @@ func (t *streamTracker) feedLine(line []byte) {
 	}
 }
 
-// feedTail 收尾时喂入残行（无换行结尾的最后一段；非 data 行忽略）
-func (t *streamTracker) feedTail(tail []byte) {
-	if len(trimSSEDataPrefix(tail)) > 0 {
-		t.feedLine(tail)
-	}
-}
-
 // markClientGone 标记客户端断开
 func (t *streamTracker) markClientGone() { t.clientGone = true }
 

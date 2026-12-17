@@ -825,8 +825,8 @@ func copyForwardHeaders(dst, src http.Header) {
 // committed=false 由调用方继续尝试下一组合（可无损切换）；提交后透传全程
 // 由 streamTracker 追踪结局，正常结束/流内错误/异常终止分别回报调用方记账。
 // 保活与止损（对齐 new-api 的 SSE 处理经验）：
-//   - ping：每 15s 向客户端写一行 SSE 注释（": ping"），防中间代理掐断长空闲连接
-//   - 空闲超时：上游连续 IdleStreamTimeoutSec 无数据 → 关闭上游 body 唤醒读循环并告知客户端
+//   - ping：除 Gemini 原生入站外，每 15s 向客户端写一行 SSE 注释（": ping"）保活
+//   - 空闲超时：上游连续 IdleStreamTimeoutSec 无数据 → 关闭上游 body 唤醒读循环
 //   - 客户端断开：立即关闭上游 body 止损（不等 transport 传播）
 //   - usage 兜底：上游未回传 usage 时按入站请求与累计输出文本本地估算
 //
@@ -863,6 +863,8 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 		conv = convert.NewOpenAIToAnthropicStream()
 	}
 
+	// Antigravity CLI 会把 SSE 注释当作非法数据块，上游和网关生成的注释都要过滤。
+	allowComments := inbound != "gemini"
 	// 写互斥：读循环与保活协程都可能写客户端
 	var writeMu sync.Mutex
 	writeOut := func(b []byte) {
@@ -904,11 +906,13 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 				return
 			case <-t.C:
 				if idle > 0 && time.Since(time.UnixMilli(lastUpstream.Load())) > idle {
-					writeOut([]byte(": keyway: upstream idle timeout\n\n"))
+					if allowComments {
+						writeOut([]byte(": keyway: upstream idle timeout\n\n"))
+					}
 					resp.Body.Close()
 					return
 				}
-				if time.Since(lastPing) >= pingEvery {
+				if allowComments && time.Since(lastPing) >= pingEvery {
 					lastPing = time.Now()
 					writeOut([]byte(": ping\n\n"))
 				}
@@ -934,6 +938,23 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 		}
 	}
 	// 行处理：窥探缓冲与后续读取统一喂入（含结局追踪与 usage 嗅探）
+	var eventStarted bool
+	forwardLine := func(line []byte) {
+		if !allowComments {
+			if line[0] == ':' {
+				return
+			}
+			// 忽略纯注释事件留下的空行，保留数据事件的原始分隔符。
+			blank := len(bytes.TrimRight(line, "\r\n")) == 0
+			if blank && !eventStarted {
+				return
+			}
+			eventStarted = !blank
+		}
+		tracker.feedLine(line)
+		s.writeStreamLine(conv, line, &u, markTTFT, writeOut)
+		tally.feed(line)
+	}
 	processChunk := func(chunk []byte) {
 		if len(chunk) == 0 {
 			return
@@ -948,9 +969,7 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 			}
 			line := lineBuf[:idx+1]
 			lineBuf = lineBuf[idx+1:]
-			tracker.feedLine(line)
-			s.writeStreamLine(conv, line, &u, markTTFT, writeOut)
-			tally.feed(line)
+			forwardLine(line)
 		}
 	}
 	processChunk(pk.buf)
@@ -961,9 +980,7 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 		}
 		if readErr != nil {
 			if len(lineBuf) > 0 {
-				tracker.feedTail(lineBuf)
-				s.writeStreamLine(conv, lineBuf, &u, markTTFT, writeOut)
-				tally.feed(lineBuf)
+				forwardLine(lineBuf)
 			}
 			if conv != nil {
 				if out, err := conv.Finish(); err == nil && len(out) > 0 {

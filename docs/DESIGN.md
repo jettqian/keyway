@@ -1,6 +1,8 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.81（与 PRD v1.5.85 对应；**图片生成透传**——`registerRelay` 新增
+- 版本：v1.82（与 PRD v1.5.86 对应，**Gemini 流式兼容性**。原生入站过滤 SSE 注释，
+  停发网关保活和超时注释，详见 §7）。
+  前版 v1.81（与 PRD v1.5.85 对应；**图片生成透传**——`registerRelay` 新增
   `/images/generations`，复用 `HandleOpenAIPassthrough`，无流式与用量解析）；
   前版 v1.80（与 PRD v1.5.84 对应；**Gemini CLI 接入**——新增 `/v1`、`/v1beta` 的
   原生模型方法，沿用透明转发、网关令牌路由及流式检测，详见 §7）；
@@ -440,7 +442,7 @@
   v1.15：令牌渠道顺序与启用集合分离；v1.14：统计页名称化/补算/时间窗/最近流量；
   v1.13：限定渠道面板交互优化；
   历史变更见文档各节与 PRD 变更记录）
-- 日期：2026-09-23
+- 日期：2026-12-17
 - 关联文档：docs/PRD.md
 - 本文档解决：架构、技术选型、数据模型落地、核心机制设计、协议转换决策表（PRD 开放
   问题 Q4）、API 设计、部署、测试与实施计划
@@ -1142,6 +1144,10 @@ Gemini 原生入站注册 `POST /v1{beta}/models/{model}:{action}`，允许 `gen
 识别顶层错误事件。日志从 `usageMetadata` 读取用量，思考令牌计入输出，用缓存命中量
 区分输入计费档。透明转发渠道探测 `gemini-*` 模型时优先使用原生流式方法。
 
+Antigravity CLI 会将 `: PING` 解析为非法数据块。Gemini 原生流在首帧窥探通过后，
+对窥探缓冲、后续完整行及末尾残行统一过滤以 `:` 开头的注释和纯注释事件的空行。
+数据行及其分隔符原样写出。上游字节计数与空闲计时在过滤前更新。
+
 ### 7.1 请求字段映射（OI→AN）
 
 | OpenAI 入站 | Anthropic 出站 | 决策 |
@@ -1217,9 +1223,10 @@ anthropic 流式取 message_delta.usage。缓存字段（cached_tokens / cache_w
 Responses output_text.delta 三种形态）同口径估算。仅用于统计补齐，日志与账单标注口径
 为上游返回优先。
 
-**流式保活与止损**：流式响应期间每 15s 向客户端发送 SSE 注释行 `: ping\n\n` 保活，
-防中间层（反代/CDN）空闲断连；上游持续无数据超过 `KEYWAY_IDLE_STREAM_TIMEOUT_S`
-（默认 300s，0 关闭）时发送注释 `: keyway: upstream idle timeout` 并关闭上游连接止损；
+**流式保活与止损**：OpenAI 和 Anthropic 入站每 15s 向客户端发送 SSE 注释行 `: ping\n\n` 保活，
+防中间层（反代/CDN）空闲断连。上游持续无数据超过 `KEYWAY_IDLE_STREAM_TIMEOUT_S`
+（默认 300s，0 关闭）时关闭上游连接止损。除 Gemini 原生入站外，关闭前发送注释
+`: keyway: upstream idle timeout`。Gemini 长时间无数据时需留意反向代理的空闲超时设置。
 客户端断开（request context 取消）立即关闭上游。写客户端经互斥锁串行化（读循环与
 保活协程并发写），每次写出后立即 Flush；保活协程引用请求上下文的局部快照、并在读
 循环结束后等待其退出（gin.Context 走对象池复用，防止跨请求残留访问）；空闲检测粒度
@@ -1682,7 +1689,7 @@ warnings 清单 + 「刷新页面查看」。
 | KEYWAY_DEFAULT_MAX_TOKENS | 8192 | OI→AN 缺省 max_tokens |
 | KEYWAY_BODY_LIMIT_MB | 50 | 请求体上限（docker-compose 部署放宽到 200） |
 | KEYWAY_RESPONSE_HEADER_TIMEOUT_S | 1800 | 上游响应头等待超时（秒），0=不限制；对齐 new-api `RELAY_RESPONSE_HEADER_TIMEOUT`。仅覆盖响应头阶段，流式 body 不受影响（不用 Client.Timeout 整体超时，避免切断长流式） |
-| KEYWAY_IDLE_STREAM_TIMEOUT_S | 300 | 流式空闲超时（秒，0 关闭）：上游持续无数据即发送保活注释并关闭上游止损；期间每 15s 向客户端发 SSE 注释 ping 防中间层断连 |
+| KEYWAY_IDLE_STREAM_TIMEOUT_S | 300 | 流式空闲超时（秒，0 关闭）。上游持续无数据超时后关闭连接。除 Gemini 原生入站外，每 15s 发送 SSE 保活注释并在超时时发送提示注释 |
 | KEYWAY_LOG_RETENTION_DAYS | 30 | 日志保留期 |
 | KEYWAY_PRICING_SYNC_HOURS | 24 | 官方价目远程同步周期（小时，models.dev + LiteLLM；0 关闭；启动先执行一次） |
 | KEYWAY_FX_SOURCE_URL | 空 | 覆盖汇率同步源（单一源无回退，自建镜像/测试用；留空用 frankfurter→jsdelivr→er-api 三源回退） |

@@ -11,6 +11,7 @@ import (
 
 func TestE2EGemini原生转发(t *testing.T) {
 	const body = `{"contents":[{"parts":[{"text":"ping"}]}],"tools":[{"functionDeclarations":[{"name":"ping"}]}]}`
+	const delta = "data: " + `{"candidates":[{"content":{"parts":[{"text":": PING"}]}}]}` + "\r\n\r\n"
 	const response = `{"candidates":[{"content":{"parts":[{"text":"pong","thoughtSignature":"signature"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":3}}`
 	mux := http.NewServeMux()
 	for _, version := range []string{"v1", "v1beta"} {
@@ -30,7 +31,7 @@ func TestE2EGemini原生转发(t *testing.T) {
 						t.Errorf("上游查询参数 = %q", r.URL.RawQuery)
 					}
 					w.Header().Set("Content-Type", "text/event-stream")
-					io.WriteString(w, "data: "+response+"\n\n")
+					io.WriteString(w, ": PING\r\n\r\n"+delta+": ping\n\ndata: "+response+"\n\n: PING")
 					return
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -64,7 +65,7 @@ func TestE2EGemini原生转发(t *testing.T) {
 			c.e.ServeHTTP(w, req)
 			want := response
 			if strings.Contains(path, "streamGenerateContent") {
-				want = "data: " + response + "\n\n"
+				want = delta + "data: " + response + "\n\n"
 			}
 			if w.Code != http.StatusOK || w.Body.String() != want {
 				t.Fatalf("Gemini 响应 = %d %s，期望 %s", w.Code, w.Body.String(), want)

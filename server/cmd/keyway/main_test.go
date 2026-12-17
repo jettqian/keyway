@@ -37,6 +37,7 @@ func mockUpstream(t *testing.T) *httptest.Server {
 		if stream, _ := req["stream"].(bool); stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			flusher := w.(http.Flusher)
+			fmt.Fprint(w, ": PING\n\n")
 			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\""+model+"\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n")
 			flusher.Flush()
 			fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\""+model+"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"你好，世界\"}}]}\n\n")
@@ -362,7 +363,7 @@ func TestE2E流式透传(t *testing.T) {
 		t.Fatalf("状态码 %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	if !strings.Contains(body, "你好，世界") || !strings.Contains(body, "[DONE]") {
+	if !strings.HasPrefix(body, ": PING\n\n") || !strings.Contains(body, "你好，世界") || !strings.Contains(body, "[DONE]") {
 		t.Fatalf("流式内容异常:\n%s", body)
 	}
 }
