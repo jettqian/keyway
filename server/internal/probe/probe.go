@@ -16,6 +16,7 @@ import (
 
 	"keyway/internal/breaker"
 	"keyway/internal/chatgpt"
+	"keyway/internal/claude"
 	"keyway/internal/config"
 	"keyway/internal/httpx"
 	"keyway/internal/proxyman"
@@ -64,49 +65,70 @@ type Engine struct {
 	pool     *httpx.Pool
 	breakers *breaker.Engine  // 探测成功联动关闭渠道×模型熔断（可空）
 	chatgpt  *chatgpt.Manager // ChatGPT 令牌管理（chatgpt 密钥探测前解析有效令牌，可空）
+	claude   *claude.Manager  // Claude 令牌管理（claude 密钥探测前解析有效令牌，可空）
 
 	mu   sync.Mutex
 	next map[int64]time.Time // 渠道 → 下次预热检查时间（节流，防并发重复预热）
 }
 
-func New(st *store.Store, secret string, r *routing.Service, pm *proxyman.Manager, cfg config.Config, breakers *breaker.Engine, cg *chatgpt.Manager) *Engine {
+func New(st *store.Store, secret string, r *routing.Service, pm *proxyman.Manager, cfg config.Config, breakers *breaker.Engine, cg *chatgpt.Manager, cl *claude.Manager) *Engine {
 	return &Engine{
 		store: st, secret: secret, routing: r, pm: pm, cfg: cfg,
 		pool:     httpx.NewPool(cfg.ResponseHeaderTimeoutSec),
 		breakers: breakers,
 		chatgpt:  cg,
+		claude:   cl,
 		next:     map[int64]time.Time{},
 	}
 }
 
-// hasChatGPTKey 渠道是否绑定 chatgpt 型密钥（v1.5.81：此类渠道跳过自动预热与矩阵——
-// 每次探测消耗订阅额度且 ChatGPT 后端无常备轻量端点）
-func hasChatGPTKey(rc *routing.ResolvedChannel) bool {
+// hasOAuthKey 渠道是否绑定 OAuth 账号型密钥（chatgpt / claude：此类渠道跳过自动预热与矩阵——
+// 每次探测消耗订阅额度且无常备轻量端点）
+func hasOAuthKey(rc *routing.ResolvedChannel) bool {
 	for _, k := range rc.Keys {
-		if k.Kind == store.KeyKindChatGPT {
+		if store.IsOAuthKey(k.Kind) {
 			return true
 		}
 	}
 	return false
 }
 
-// keyPlainFor 解析单个密钥发往 line 的出站明文与账号 ID：api 密钥解密原值
-// （accountID 空）；chatgpt 密钥只允许发往 ChatGPT 后端（防令牌外泄），取当前
-// 有效 access_token（EnsureFresh，快过期自动刷新）
-func (e *Engine) keyPlainFor(k *store.Key, line string) (plain, accountID string, err error) {
-	if k.Kind != store.KeyKindChatGPT {
+// keyPlainFor 解析单个密钥发往 line 的出站明文与类型标记：
+// api 密钥解密原值；chatgpt / claude 密钥只允许发往对应官方后端（防令牌外泄），
+// 并走与探测同一代理客户端刷新令牌（尊重渠道 proxy_policy）
+func (e *Engine) keyPlainFor(k *store.Key, line, proxyURL string) (plain, accountID, keyKind string, err error) {
+	if !store.IsOAuthKey(k.Kind) {
 		plain, err = routing.DecodeKeyValue(e.secret, k)
-		return plain, "", err
+		return plain, "", store.KeyKindAPI, err
 	}
-	if !chatgpt.IsBackendURL(line) {
-		return "", "", fmt.Errorf("%w（线路 %s）", chatgpt.ErrNotBackendURL, shortURL(line))
-	}
-	if e.chatgpt == nil {
-		return "", "", fmt.Errorf("ChatGPT 令牌管理器未初始化")
+	var refreshClient *http.Client
+	if proxyURL != "" {
+		c, cerr := e.pool.Get(proxyURL)
+		if cerr != nil {
+			return "", "", k.Kind, cerr
+		}
+		refreshClient = c
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeWait)
 	defer cancel()
-	return e.chatgpt.EnsureFresh(ctx, k, nil)
+	if k.Kind == store.KeyKindChatGPT {
+		if !chatgpt.IsBackendURL(line) {
+			return "", "", k.Kind, fmt.Errorf("%w（线路 %s）", chatgpt.ErrNotBackendURL, shortURL(line))
+		}
+		if e.chatgpt == nil {
+			return "", "", k.Kind, fmt.Errorf("ChatGPT 令牌管理器未初始化")
+		}
+		tok, acct, ferr := e.chatgpt.EnsureFresh(ctx, k, refreshClient)
+		return tok, acct, k.Kind, ferr
+	}
+	if !claude.IsBackendURL(line) {
+		return "", "", k.Kind, fmt.Errorf("%w（线路 %s）", claude.ErrNotBackendURL, shortURL(line))
+	}
+	if e.claude == nil {
+		return "", "", k.Kind, fmt.Errorf("Claude 令牌管理器未初始化")
+	}
+	tok, ferr := e.claude.EnsureFresh(ctx, k, refreshClient)
+	return tok, "", k.Kind, ferr
 }
 
 // warmupInterval 预热节拍（分钟）；≤0 = 按需预热关闭（KEYWAY_PROBE_INTERVAL_MIN=0）
@@ -174,8 +196,8 @@ func (e *Engine) warmup(ch *store.Channel) {
 	if len(rc.Keys) == 0 {
 		return
 	}
-	if hasChatGPTKey(rc) {
-		return // chatgpt 密钥探测消耗订阅额度，跳过预热（FR-K12）
+	if hasOAuthKey(rc) {
+		return // OAuth 账号密钥探测消耗订阅额度，跳过预热（FR-K12）
 	}
 	models := probeModels(ch)
 	if len(models) == 0 || len(rc.BaseURLs) == 0 {
@@ -210,7 +232,7 @@ func (e *Engine) warmup(ch *store.Channel) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), probeWait)
 			defer cancel()
-			results[i] = e.probeOne(ctx, ch, routing.ApplyModelMapping(ch, model), keyPlain, "", c.line, c.proxyURL, c.via, shape, true)
+			results[i] = e.probeOne(ctx, ch, routing.ApplyModelMapping(ch, model), keyPlain, "", store.KeyKindAPI, c.line, c.proxyURL, c.via, shape, true)
 		}()
 	}
 	wg.Wait()
@@ -226,10 +248,10 @@ func (e *Engine) ProbeChannel(ch *store.Channel) ([]Result, error) {
 	if len(rc.Keys) == 0 {
 		return nil, fmt.Errorf("渠道无可用密钥")
 	}
-	if hasChatGPTKey(rc) {
-		// ChatGPT 后端无轻量健康端点，矩阵探测（≤20 个请求）烧订阅额度且无意义；
+	if hasOAuthKey(rc) {
+		// OAuth 账号后端无轻量健康端点，矩阵探测（≤20 个请求）烧订阅额度且无意义；
 		// 连通性用「逐密钥测试」验证（FR-K12）
-		return nil, fmt.Errorf("含 ChatGPT 账号密钥的渠道不做矩阵探测（消耗订阅额度），请用「逐密钥测试」验证连通")
+		return nil, fmt.Errorf("含账号登录型密钥（ChatGPT / Claude）的渠道不做矩阵探测（消耗订阅额度），请用「逐密钥测试」验证连通")
 	}
 	models := probeModels(ch)
 	if len(models) == 0 {
@@ -261,7 +283,7 @@ func (e *Engine) ProbeChannel(ch *store.Channel) ([]Result, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = e.probeOnce(ch, models, keyPlain, "", t.line, t.proxyURL, t.via)
+			results[i] = e.probeOnce(ch, models, keyPlain, "", store.KeyKindAPI, t.line, t.proxyURL, t.via)
 		}()
 	}
 	wg.Wait()
@@ -279,7 +301,7 @@ func (e *Engine) ProbeChannel(ch *store.Channel) ([]Result, error) {
 	return results, nil
 }
 
-// ProbeKeys 并发逐密钥测试（首线路直连路径）
+// ProbeKeys 并发逐密钥测试（首线路 + 遵循渠道代理策略的首选路径，不绕过 proxy_only）
 func (e *Engine) ProbeKeys(ch *store.Channel) ([]KeyResult, error) {
 	rc, err := e.routing.ForChannel(ch)
 	if err != nil {
@@ -292,11 +314,16 @@ func (e *Engine) ProbeKeys(ch *store.Channel) ([]KeyResult, error) {
 	if len(rc.BaseURLs) == 0 {
 		return nil, fmt.Errorf("渠道无线路")
 	}
+	paths := e.pm.Paths(rc.PersonalProxyURL, ch.AllowPublicProxy == 1, ch.ProxyPolicy)
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("渠道无可用出站路径（请检查仅代理策略与代理配置）")
+	}
+	p := paths[0]
 	line := rc.BaseURLs[0]
 	out := make([]KeyResult, len(rc.Keys))
 	var wg sync.WaitGroup
 	for i, k := range rc.Keys {
-		plain, accountID, err := e.keyPlainFor(k, line) // chatgpt 密钥取有效 access_token（FR-K12）
+		plain, accountID, keyKind, err := e.keyPlainFor(k, line, p.ProxyURL)
 		if err != nil {
 			out[i] = KeyResult{KeyID: k.ID, Name: k.Name, Error: err.Error()}
 			continue
@@ -304,7 +331,7 @@ func (e *Engine) ProbeKeys(ch *store.Channel) ([]KeyResult, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res := e.probeOnce(ch, models, plain, accountID, line, "", "direct")
+			res := e.probeOnce(ch, models, plain, accountID, keyKind, line, p.ProxyURL, p.Via)
 			out[i] = KeyResult{
 				KeyID: k.ID, Name: k.Name, OK: res.OK, LatencyMs: res.LatencyMs, Error: res.Error,
 			}
@@ -363,7 +390,7 @@ func shapeLabel(shape string) string {
 // 任一成功即该组合健康；全部失败时汇报各模型末次错误摘要（含上游响应体 message）。
 // 整个组合共享 probeWait 总超时（所有回退请求用同一 deadline，上限确定）。
 // accountID 非空 = chatgpt 密钥探测：附加 chatgpt-account-id 头（v1.5.81）
-func (e *Engine) probeOnce(ch *store.Channel, models []string, keyPlain, accountID, line, proxyURL, via string) Result {
+func (e *Engine) probeOnce(ch *store.Channel, models []string, keyPlain, accountID, keyKind, line, proxyURL, via string) Result {
 	result := Result{LineURL: line, Via: via}
 	var modelErrs []string
 	ctx, cancel := context.WithTimeout(context.Background(), probeWait)
@@ -374,11 +401,13 @@ func (e *Engine) probeOnce(ch *store.Channel, models []string, keyPlain, account
 		var shapeErrs []string
 		var last Result
 		shapes := probeShapes(ch, m)
-		if accountID != "" {
+		if keyKind == store.KeyKindChatGPT {
 			shapes = []string{"openai-responses"} // ChatGPT 后端 responses-only，其余形态必然失败
+		} else if keyKind == store.KeyKindClaude {
+			shapes = []string{"anthropic"} // Claude 官方 OAuth 后端仅支持 Anthropic /v1/messages
 		}
 		for _, shape := range shapes {
-			last = e.probeOne(ctx, ch, upstreamModel, keyPlain, accountID, line, proxyURL, via, shape, false)
+			last = e.probeOne(ctx, ch, upstreamModel, keyPlain, accountID, keyKind, line, proxyURL, via, shape, false)
 			if last.OK {
 				last.Model = m // 记录判定健康的模型（熔断恢复联动用）
 				return last
@@ -405,7 +434,7 @@ func (e *Engine) probeOnce(ch *store.Channel, models []string, keyPlain, account
 // 完不成会误判失败），且探测成本更高。
 // loose = 线路预热语义（FR-S1，v1.5.45）：4xx 也记为通并取延迟——4xx 是
 // 模型/密钥维度问题，不代表线路差；仅网络错误、HTML 回退、5xx 记为不通
-func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlain, accountID, line, proxyURL, via, shape string, loose bool) Result {
+func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlain, accountID, keyKind, line, proxyURL, via, shape string, loose bool) Result {
 	result := Result{LineURL: line, Via: via}
 
 	var body []byte
@@ -428,7 +457,7 @@ func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlai
 			"max_output_tokens": 16,
 			"stream":            true,
 		}
-		if accountID != "" {
+		if keyKind == store.KeyKindChatGPT {
 			chatgpt.PrepareRequest(m) // 与真实转发同一规范化（store:false、input 数组，FR-K11）
 		}
 		body, _ = json.Marshal(m)
@@ -445,7 +474,7 @@ func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlai
 	var target string
 	if shape == "gemini" {
 		target = httpx.GeminiEndpoint(line, "v1beta", model, "streamGenerateContent")
-	} else if accountID != "" {
+	} else if keyKind == store.KeyKindChatGPT {
 		target = httpx.UpstreamEndpointBare(line, path)
 	} else {
 		target = httpx.UpstreamEndpoint(line, path)
@@ -458,14 +487,16 @@ func (e *Engine) probeOne(ctx context.Context, ch *store.Channel, model, keyPlai
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	if shape == "gemini" {
+	if keyKind == store.KeyKindClaude {
+		claude.ApplyHeaders(req.Header, keyPlain)
+	} else if shape == "gemini" {
 		req.Header.Set("x-goog-api-key", keyPlain)
 	} else if shape == "anthropic" {
 		req.Header.Set("x-api-key", keyPlain)
 		req.Header.Set("anthropic-version", "2023-06-01")
 	} else {
 		req.Header.Set("Authorization", "Bearer "+keyPlain)
-		if accountID != "" {
+		if keyKind == store.KeyKindChatGPT && accountID != "" {
 			chatgpt.ApplyHeaders(req.Header, accountID)
 		}
 	}

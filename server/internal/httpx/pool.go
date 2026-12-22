@@ -83,20 +83,55 @@ func (p *Pool) Get(proxyURL string) (*http.Client, error) {
 		transport.Proxy = http.ProxyURL(u)
 	}
 	cl := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return fmt.Errorf("stopped after 10 redirects")
-			}
-			origin := via[0].URL
-			if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
-				req.Header.Del("x-goog-api-key")
-			}
-			return nil
-		},
+		Transport:     transport,
+		CheckRedirect: safeCheckRedirect,
 	}
 	p.clients[proxyURL] = cl
 	return cl, nil
+}
+
+// safeCheckRedirect 重定向安全回调：最多 10 跳；跨主机或协议变更时剥离所有凭据头
+// （Go 标准库仅自动剥离 Authorization/Cookie，自定义的 x-api-key、x-goog-api-key、
+// chatgpt-account-id 需显式清理，防止重定向外泄凭据或账号标识）
+func safeCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+		req.Header.Del("Authorization")
+		req.Header.Del("x-api-key")
+		req.Header.Del("x-goog-api-key")
+		req.Header.Del("chatgpt-account-id")
+		req.Header.Del("Cookie")
+		req.Header.Del("Proxy-Authorization")
+	}
+	return nil
+}
+
+// NewOAuthClient 构造用于 OAuth 令牌请求/设备码轮询的短超时客户端：
+// proxyURL 非空时强制走指定代理；为空时尊重环境 HTTPS_PROXY（与 http.DefaultTransport 一致）
+func NewOAuthClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	transport := &http.Transport{
+		DialContext:         dialer.DialContext,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		Proxy:               http.ProxyFromEnvironment,
+	}
+	if strings.TrimSpace(proxyURL) != "" {
+		u, err := ParseProxyURL(strings.TrimSpace(proxyURL))
+		if err != nil {
+			return nil, err
+		}
+		transport.Proxy = http.ProxyURL(u)
+	}
+	return &http.Client{
+		Transport:     transport,
+		Timeout:       timeout,
+		CheckRedirect: safeCheckRedirect,
+	}, nil
 }
 
 // ParseProxyURL 校验代理地址（http/https/socks5）

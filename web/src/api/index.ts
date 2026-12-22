@@ -3,6 +3,11 @@ import type {
   User,
   ApiKey,
   ApiKeyInput,
+  PublicProxy,
+  OAuthProxyOptions,
+  OAuthAccount,
+  DeviceLoginSession,
+  DevicePollResult,
   Channel,
   ChannelInput,
   GatewayToken,
@@ -45,20 +50,33 @@ export const updateKey = (id: number, input: ApiKeyInput) => put<{ key: ApiKey }
 export const updateKeyStatus = (id: number, status: 1 | 2) =>
   put<void>(`/api/keys/${id}/status`, { status })
 export const deleteKey = (id: number) => del<void>(`/api/keys/${id}`)
-export const refreshKey = (id: number) => put<{ key: ApiKey }>(`/api/keys/${id}/refresh`)
+export const refreshKey = (id: number, proxy?: OAuthProxyOptions) =>
+  put<{ key: ApiKey }>(`/api/keys/${id}/refresh`, proxy)
+export const listPublicProxies = () => get<{ proxies: PublicProxy[] }>('/api/proxies')
 
-// ---------- ChatGPT 账号登录（v1.5.81） ----------
-export interface ChatGPTAccount {
-  accountId: string
-  plan: string
-  email?: string
-  expiresAt: number
-}
+// ---------- ChatGPT / Claude 账号登录 ----------
+export type ChatGPTAccount = OAuthAccount
 export const startChatGPTLogin = () => post<{ authUrl: string }>('/api/chatgpt/login/start')
-export const completeChatGPTLogin = (callbackUrl: string, name?: string) =>
-  post<{ key: ApiKey; account: ChatGPTAccount }>('/api/chatgpt/login/complete', {
+export const completeChatGPTLogin = (callbackUrl: string, name?: string, proxy?: OAuthProxyOptions) =>
+  post<{ key: ApiKey; account: OAuthAccount }>('/api/chatgpt/login/complete', {
     callbackUrl,
     name,
+    ...proxy,
+  })
+export const startChatGPTDeviceLogin = (proxy?: OAuthProxyOptions) =>
+  post<DeviceLoginSession>('/api/chatgpt/login/device/start', proxy ?? {})
+export const pollChatGPTDeviceLogin = (sessionId: string, name?: string, proxy?: OAuthProxyOptions) =>
+  post<DevicePollResult>('/api/chatgpt/login/device/poll', {
+    sessionId,
+    name,
+    ...proxy,
+  })
+export const startClaudeLogin = () => post<{ authUrl: string }>('/api/claude/login/start')
+export const completeClaudeLogin = (authCode: string, name?: string, proxy?: OAuthProxyOptions) =>
+  post<{ key: ApiKey; account: OAuthAccount }>('/api/claude/login/complete', {
+    authCode,
+    name,
+    ...proxy,
   })
 
 // ---------- 渠道 ----------

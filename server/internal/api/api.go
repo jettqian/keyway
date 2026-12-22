@@ -11,6 +11,7 @@ import (
 	"keyway/internal/auth"
 	"keyway/internal/breaker"
 	"keyway/internal/chatgpt"
+	"keyway/internal/claude"
 	"keyway/internal/fxrate"
 	"keyway/internal/probe"
 	"keyway/internal/proxyman"
@@ -28,10 +29,11 @@ type Server struct {
 	Breaker *breaker.Engine
 	BaseURL string
 	ChatGPT *chatgpt.Manager // ChatGPT 账号登录与令牌刷新（v1.5.81）
+	Claude  *claude.Manager  // Claude 账号登录与令牌刷新
 }
 
-func New(st *store.Store, secret string, a *auth.Service, p *probe.Engine, pm *proxyman.Manager, fx *fxrate.Engine, bk *breaker.Engine, baseURL string, cg *chatgpt.Manager) *Server {
-	return &Server{Store: st, Secret: secret, Auth: a, Probe: p, PM: pm, Fx: fx, Breaker: bk, BaseURL: baseURL, ChatGPT: cg}
+func New(st *store.Store, secret string, a *auth.Service, p *probe.Engine, pm *proxyman.Manager, fx *fxrate.Engine, bk *breaker.Engine, baseURL string, cg *chatgpt.Manager, cl *claude.Manager) *Server {
+	return &Server{Store: st, Secret: secret, Auth: a, Probe: p, PM: pm, Fx: fx, Breaker: bk, BaseURL: baseURL, ChatGPT: cg, Claude: cl}
 }
 
 const sessionCookie = "keyway_session"
@@ -169,8 +171,13 @@ func (s *Server) RegisterRoutes(r *gin.RouterGroup) {
 	r.PUT("/keys/:id/status", s.handleUpdateKeyStatus)
 	r.PUT("/keys/:id/refresh", s.handleRefreshKey)
 	r.DELETE("/keys/:id", s.handleDeleteKey)
+	r.GET("/proxies", s.handleListPublicProxies)
 	r.POST("/chatgpt/login/start", s.handleChatGPTLoginStart)
 	r.POST("/chatgpt/login/complete", s.handleChatGPTLoginComplete)
+	r.POST("/chatgpt/login/device/start", s.handleChatGPTDeviceStart)
+	r.POST("/chatgpt/login/device/poll", s.handleChatGPTDevicePoll)
+	r.POST("/claude/login/start", s.handleClaudeLoginStart)
+	r.POST("/claude/login/complete", s.handleClaudeLoginComplete)
 
 	r.GET("/channels", s.handleListChannels)
 	r.POST("/channels", s.handleCreateChannel)

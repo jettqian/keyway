@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"net/http"
 	"testing"
 
 	"keyway/internal/convert"
@@ -57,6 +58,65 @@ func TestSniffUsage(t *testing.T) {
 		got := sniffUsage(convert.Usage{}, []byte(c.line))
 		if got != c.want {
 			t.Fatalf("%s: got %+v want %+v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestCopyForwardHeadersStripsIPAndSensitive 确认透传请求头不会把用户真实 IP、反代链路头、
+// Cookie/来源头或 hop-by-hop 头泄露给 OpenAI/Anthropic 等上游
+func TestCopyForwardHeadersStripsIPAndSensitive(t *testing.T) {
+	src := http.Header{}
+	src.Set("Authorization", "Bearer kw-secret")
+	src.Set("x-api-key", "kw-secret")
+	src.Set("x-goog-api-key", "kw-secret")
+	src.Set("X-Forwarded-For", "1.2.3.4, 5.6.7.8")
+	src.Set("X-Real-IP", "1.2.3.4")
+	src.Set("Forwarded", "for=1.2.3.4;proto=https")
+	src.Set("CF-Connecting-IP", "1.2.3.4")
+	src.Set("True-Client-IP", "1.2.3.4")
+	src.Set("CF-IPCountry", "CN")
+	src.Set("X-Forwarded-Proto", "https")
+	src.Set("X-Forwarded-Host", "keyway.internal.local")
+	src.Set("Via", "1.1 nginx")
+	src.Set("Cookie", "keyway_session=top-secret-session")
+	src.Set("Origin", "https://keyway.internal.local")
+	src.Set("Referer", "https://keyway.internal.local/keys")
+	src.Set("X-Keyway-CSRF", "1")
+	src.Set("Sec-Fetch-Site", "same-origin")
+	src.Set("Sec-Ch-Ua", `"Chromium";v="130"`)
+	src.Set("Connection", "keep-alive, X-Custom-Hop")
+	src.Set("X-Custom-Hop", "drop-me")
+	src.Set("Proxy-Authorization", "Basic abc")
+	// 正常业务协议头应保留
+	src.Set("User-Agent", "codex_cli_rs/0.1.0")
+	src.Set("OpenAI-Beta", "responses=experimental")
+	src.Set("anthropic-beta", "prompt-caching-2024-07-31")
+	src.Set("originator", "codex_cli_rs")
+
+	dst := http.Header{}
+	copyForwardHeaders(dst, src)
+
+	forbidden := []string{
+		"Authorization", "x-api-key", "x-goog-api-key",
+		"X-Forwarded-For", "X-Real-IP", "Forwarded",
+		"CF-Connecting-IP", "True-Client-IP", "CF-IPCountry",
+		"X-Forwarded-Proto", "X-Forwarded-Host", "Via",
+		"Cookie", "Origin", "Referer", "X-Keyway-CSRF",
+		"Sec-Fetch-Site", "Sec-Ch-Ua", "Connection", "X-Custom-Hop", "Proxy-Authorization",
+	}
+	for _, h := range forbidden {
+		if v := dst.Get(h); v != "" {
+			t.Errorf("敏感/IP 头 %s 不应透传给上游，实际=%q", h, v)
+		}
+	}
+	for k, want := range map[string]string{
+		"User-Agent":     "codex_cli_rs/0.1.0",
+		"OpenAI-Beta":    "responses=experimental",
+		"anthropic-beta": "prompt-caching-2024-07-31",
+		"originator":     "codex_cli_rs",
+	} {
+		if got := dst.Get(k); got != want {
+			t.Errorf("正常协议头 %s 应保留 %q，实际 %q", k, want, got)
 		}
 	}
 }

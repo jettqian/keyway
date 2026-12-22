@@ -118,9 +118,9 @@ func (s *Server) handleConfigExport(c *gin.Context) {
 		k := &keys[i]
 		keyNameByID[k.ID] = k.Name
 		ek := configExportKey{Name: k.Name, Note: k.Note, Status: k.Status, Kind: k.Kind}
-		// ChatGPT 账号令牌不随完整导出外带：两个实例持有同一组令牌会轮流轮换
-		// refresh_token，必有一方失效；目标实例需重新登录（v1.5.82）
-		if secrets && k.Kind != store.KeyKindChatGPT {
+		// OAuth 账号令牌（chatgpt / claude）不随完整导出外带：两个实例持有同一组令牌会轮流轮换
+		// refresh_token，必有一方失效；目标实例需重新登录
+		if secrets && !store.IsOAuthKey(k.Kind) {
 			if plain, err := crypto.Decrypt(s.Secret, crypto.PurposeKey, k.ValueEnc); err == nil {
 				ek.Value = string(plain)
 			}
@@ -223,10 +223,14 @@ func channelToExport(ch *store.Channel, keyNameByID map[int64]string) configExpo
 
 // keyKindOrAPI 密钥类型兜底：空/未知值回退 api（v1.5.81 前的导出文件无 kind 字段）
 func keyKindOrAPI(kind string) string {
-	if kind == store.KeyKindChatGPT {
+	switch kind {
+	case store.KeyKindChatGPT:
 		return store.KeyKindChatGPT
+	case store.KeyKindClaude:
+		return store.KeyKindClaude
+	default:
+		return store.KeyKindAPI
 	}
-	return store.KeyKindAPI
 }
 
 // handleConfigImport 导入用户配置（合并模式，重复导入幂等）：
@@ -308,9 +312,8 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 			res.KeysReused++ // 同名复用，不覆盖现有值
 			continue
 		}
-		if keyKindOrAPI(ek.Kind) == store.KeyKindChatGPT {
-			// ChatGPT 账号不按令牌导入（同一组令牌被两个实例轮换必有一方失效），
-			// 含 v1.5.81 导出的带令牌文件
+		if store.IsOAuthKey(keyKindOrAPI(ek.Kind)) {
+			// OAuth 账号密钥（chatgpt / claude）不按令牌导入（同一组令牌被两个实例轮换必有一方失效）
 			res.KeysChatGPTSkipped++
 			continue
 		}
@@ -339,7 +342,7 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		res.warn("%d 个密钥条目不含明文值（纯结构导出），未创建", res.KeysMissing)
 	}
 	if res.KeysChatGPTSkipped > 0 {
-		res.warn("%d 个 ChatGPT 账号密钥未导入（令牌不随配置迁移），请在本实例重新登录后绑定渠道", res.KeysChatGPTSkipped)
+		res.warn("%d 个账号登录型密钥（ChatGPT / Claude）未导入（令牌不随配置迁移），请在本实例重新登录后绑定渠道", res.KeysChatGPTSkipped)
 	}
 
 	// 2. 渠道（同名跳过复用：重复导入幂等，不产生副本）

@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"keyway/internal/chatgpt"
+	"keyway/internal/claude"
 	"keyway/internal/crypto"
 	"keyway/internal/httpx"
 	"keyway/internal/proxyman"
@@ -31,14 +34,19 @@ func (s *Server) keyDTO(k *store.Key) gin.H {
 	if k.LastError != nil {
 		dto["lastError"] = *k.LastError
 	}
-	// chatgpt 密钥解出展示字段（不回显任何令牌明文）
+	// OAuth 账号密钥解出展示字段（不回显任何令牌明文）
 	if k.Kind == store.KeyKindChatGPT {
 		if b, err := chatgpt.DecryptBundle(s.Secret, k.ValueEnc); err == nil {
-			acct := b.AccountID
-			if len(acct) > 10 {
-				acct = acct[:6] + "…" + acct[len(acct)-4:]
+			dto["accountId"] = maskAccountID(b.AccountID)
+			dto["plan"] = b.Plan
+			dto["expiresAt"] = b.ExpiresAt
+			if b.Email != "" {
+				dto["email"] = b.Email
 			}
-			dto["accountId"] = acct
+		}
+	} else if k.Kind == store.KeyKindClaude {
+		if b, err := claude.DecryptBundle(s.Secret, k.ValueEnc); err == nil {
+			dto["accountId"] = maskAccountID(b.AccountID)
 			dto["plan"] = b.Plan
 			dto["expiresAt"] = b.ExpiresAt
 			if b.Email != "" {
@@ -47,6 +55,13 @@ func (s *Server) keyDTO(k *store.Key) gin.H {
 		}
 	}
 	return dto
+}
+
+func maskAccountID(acct string) string {
+	if len(acct) > 10 {
+		return acct[:6] + "…" + acct[len(acct)-4:]
+	}
+	return acct
 }
 
 func (s *Server) handleListKeys(c *gin.Context) {
@@ -155,28 +170,122 @@ func (s *Server) handleUpdateKeyEditGuard(c *gin.Context, hasValue bool) (*store
 		s.fail(c, http.StatusNotFound, "密钥不存在")
 		return nil, false
 	}
-	if hasValue && k.Kind == store.KeyKindChatGPT {
-		s.fail(c, http.StatusBadRequest, "ChatGPT 账号密钥不支持直接改值，请删除后重新登录或使用刷新")
+	if hasValue && store.IsOAuthKey(k.Kind) {
+		s.fail(c, http.StatusBadRequest, "账号登录型密钥不支持直接改值，请删除后重新登录或使用刷新")
 		return nil, false
 	}
 	return &k, true
 }
 
-// handleRefreshKey 手动刷新 chatgpt 密钥令牌（api 密钥无刷新语义）
+// handleListPublicProxies 返回已启用的公共代理摘要（不含明文 URL，供登录/刷新选出口）
+func (s *Server) handleListPublicProxies(c *gin.Context) {
+	if s.PM == nil {
+		s.ok(c, gin.H{"proxies": []proxyman.PublicProxyInfo{}})
+		return
+	}
+	s.ok(c, gin.H{"proxies": s.PM.ListPublic()})
+}
+
+// resolveOAuthClient 解析 OAuth 登录/刷新请求指定的出口代理：
+// 优先 proxyUrl（自定义代理），其次 proxyId（公共代理池），缺省返回 nil（走默认客户端）
+func (s *Server) resolveOAuthClient(proxyID int64, proxyURL string) (*http.Client, error) {
+	raw := trimOrEmpty(proxyURL)
+	if raw == "" && proxyID > 0 {
+		if s.PM == nil {
+			return nil, fmt.Errorf("公共代理池未初始化")
+		}
+		u, ok := s.PM.ResolvePublic(proxyID)
+		if !ok {
+			return nil, fmt.Errorf("所选公共代理不存在或已停用")
+		}
+		raw = u
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	return httpx.NewOAuthClient(raw, 30*time.Second)
+}
+
+// inferKeyProxyURL 查找绑定了 keyID 的用户渠道首选代理（手动刷新未显式指定代理时自动复用，
+// 保持刷新与转发出口一致，且尊重渠道 proxy_policy）
+func (s *Server) inferKeyProxyURL(userID, keyID int64) string {
+	if s.PM == nil {
+		return ""
+	}
+	var chans []store.Channel
+	s.Store.DB().Where("user_id = ? AND enabled = 1", userID).Order("priority DESC, id").Find(&chans)
+	for i := range chans {
+		var ids []int64
+		if json.Unmarshal([]byte(chans[i].KeyIDsJSON), &ids) != nil {
+			continue
+		}
+		matched := false
+		for _, id := range ids {
+			if id == keyID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		personal := ""
+		if chans[i].ProxyURLEnc != nil {
+			if plain, err := crypto.Decrypt(s.Secret, crypto.PurposeProxy, chans[i].ProxyURLEnc); err == nil {
+				personal = string(plain)
+			}
+		}
+		paths := s.PM.Paths(personal, chans[i].AllowPublicProxy == 1, chans[i].ProxyPolicy)
+		for _, p := range paths {
+			if p.ProxyURL != "" {
+				return p.ProxyURL
+			}
+		}
+	}
+	return ""
+}
+
+// handleRefreshKey 手动刷新 OAuth 账号密钥令牌（支持 chatgpt 与 claude；可选代理参数）
 func (s *Server) handleRefreshKey(c *gin.Context) {
 	k, ok := s.loadOwnKey(c)
 	if !ok {
 		return
 	}
-	if k.Kind != store.KeyKindChatGPT {
-		s.fail(c, http.StatusBadRequest, "仅 ChatGPT 账号密钥支持刷新")
+	if !store.IsOAuthKey(k.Kind) {
+		s.fail(c, http.StatusBadRequest, "仅账号登录型密钥（ChatGPT / Claude）支持刷新")
 		return
 	}
-	if s.ChatGPT == nil {
-		s.fail(c, http.StatusInternalServerError, "令牌管理器未初始化")
+	var req struct {
+		ProxyID  int64  `json:"proxyId"`
+		ProxyURL string `json:"proxyUrl"`
+	}
+	if c.Request.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(c.Request.Body, 8<<10)).Decode(&req)
+	}
+	if req.ProxyID == 0 && trimOrEmpty(req.ProxyURL) == "" {
+		req.ProxyURL = s.inferKeyProxyURL(currentUser(c).ID, k.ID)
+	}
+	cl, cerr := s.resolveOAuthClient(req.ProxyID, req.ProxyURL)
+	if cerr != nil {
+		s.fail(c, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	if err := s.ChatGPT.RefreshNow(c.Request.Context(), k); err != nil {
+	var err error
+	switch k.Kind {
+	case store.KeyKindChatGPT:
+		if s.ChatGPT == nil {
+			s.fail(c, http.StatusInternalServerError, "ChatGPT 令牌管理器未初始化")
+			return
+		}
+		err = s.ChatGPT.RefreshNowWithClient(c.Request.Context(), k, cl)
+	case store.KeyKindClaude:
+		if s.Claude == nil {
+			s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
+			return
+		}
+		err = s.Claude.RefreshNowWithClient(c.Request.Context(), k, cl)
+	}
+	if err != nil {
 		s.fail(c, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -195,7 +304,7 @@ func (s *Server) loadOwnKey(c *gin.Context) (*store.Key, bool) {
 	return &k, true
 }
 
-// handleChatGPTLoginStart 发起 ChatGPT 账号登录：返回 PKCE 授权链接（FR-K9）
+// handleChatGPTLoginStart 发起 ChatGPT 账号登录（PKCE 回调模式，备用）
 func (s *Server) handleChatGPTLoginStart(c *gin.Context) {
 	authURL, err := s.ChatGPT.StartLogin(currentUser(c).ID)
 	if err != nil {
@@ -205,17 +314,124 @@ func (s *Server) handleChatGPTLoginStart(c *gin.Context) {
 	s.ok(c, gin.H{"authUrl": authURL})
 }
 
-// handleChatGPTLoginComplete 粘贴回调地址完成登录并创建 kind=chatgpt 密钥（FR-K9）
+// handleChatGPTLoginComplete 粘贴回调地址完成登录并创建 kind=chatgpt 密钥
 func (s *Server) handleChatGPTLoginComplete(c *gin.Context) {
 	var req struct {
 		CallbackURL string `json:"callbackUrl"`
 		Name        string `json:"name"`
+		ProxyID     int64  `json:"proxyId"`
+		ProxyURL    string `json:"proxyUrl"`
 	}
 	if err := c.BindJSON(&req); err != nil || trimOrEmpty(req.CallbackURL) == "" {
 		s.fail(c, http.StatusBadRequest, "缺少回调地址")
 		return
 	}
-	k, info, err := s.ChatGPT.CompleteLogin(c.Request.Context(), currentUser(c).ID, req.CallbackURL, trimOrEmpty(req.Name))
+	cl, cerr := s.resolveOAuthClient(req.ProxyID, req.ProxyURL)
+	if cerr != nil {
+		s.fail(c, http.StatusBadRequest, cerr.Error())
+		return
+	}
+	k, info, err := s.ChatGPT.CompleteLoginWithClient(c.Request.Context(), currentUser(c).ID, req.CallbackURL, trimOrEmpty(req.Name), cl)
+	if err != nil {
+		s.fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.ok(c, gin.H{"key": s.keyDTO(k), "account": info})
+}
+
+// handleChatGPTDeviceStart 发起 ChatGPT 设备码登录（推荐模式，无需 localhost 回调端口）
+func (s *Server) handleChatGPTDeviceStart(c *gin.Context) {
+	var req struct {
+		ProxyID  int64  `json:"proxyId"`
+		ProxyURL string `json:"proxyUrl"`
+	}
+	if c.Request.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(c.Request.Body, 8<<10)).Decode(&req)
+	}
+	cl, cerr := s.resolveOAuthClient(req.ProxyID, req.ProxyURL)
+	if cerr != nil {
+		s.fail(c, http.StatusBadRequest, cerr.Error())
+		return
+	}
+	sess, err := s.ChatGPT.StartDeviceLogin(c.Request.Context(), currentUser(c).ID, cl)
+	if err != nil {
+		s.fail(c, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.ok(c, sess)
+}
+
+// handleChatGPTDevicePoll 轮询 ChatGPT 设备码授权状态；确认后自动落库 kind=chatgpt 密钥
+func (s *Server) handleChatGPTDevicePoll(c *gin.Context) {
+	var req struct {
+		SessionID string `json:"sessionId"`
+		Name      string `json:"name"`
+		ProxyID   int64  `json:"proxyId"`
+		ProxyURL  string `json:"proxyUrl"`
+	}
+	if err := c.BindJSON(&req); err != nil || trimOrEmpty(req.SessionID) == "" {
+		s.fail(c, http.StatusBadRequest, "缺少设备会话标识")
+		return
+	}
+	cl, cerr := s.resolveOAuthClient(req.ProxyID, req.ProxyURL)
+	if cerr != nil {
+		s.fail(c, http.StatusBadRequest, cerr.Error())
+		return
+	}
+	res, err := s.ChatGPT.PollDeviceLogin(c.Request.Context(), currentUser(c).ID, trimOrEmpty(req.SessionID), trimOrEmpty(req.Name), cl)
+	if err != nil {
+		s.fail(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	out := gin.H{"status": res.Status}
+	if res.Interval > 0 {
+		out["interval"] = res.Interval
+	}
+	if res.Key != nil {
+		out["key"] = s.keyDTO(res.Key)
+	}
+	if res.Account != nil {
+		out["account"] = res.Account
+	}
+	s.ok(c, out)
+}
+
+// handleClaudeLoginStart 发起 Claude 账号远程授权码登录（PKCE + 官方回调展示页）
+func (s *Server) handleClaudeLoginStart(c *gin.Context) {
+	if s.Claude == nil {
+		s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
+		return
+	}
+	authURL, err := s.Claude.StartLogin(currentUser(c).ID)
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.ok(c, gin.H{"authUrl": authURL})
+}
+
+// handleClaudeLoginComplete 用 Anthropic 回调页展示的授权码完成登录并创建 kind=claude 密钥
+func (s *Server) handleClaudeLoginComplete(c *gin.Context) {
+	if s.Claude == nil {
+		s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
+		return
+	}
+	var req struct {
+		AuthCode string `json:"authCode"`
+		Name     string `json:"name"`
+		ProxyID  int64  `json:"proxyId"`
+		ProxyURL string `json:"proxyUrl"`
+	}
+	if err := c.BindJSON(&req); err != nil || trimOrEmpty(req.AuthCode) == "" {
+		s.fail(c, http.StatusBadRequest, "缺少授权码")
+		return
+	}
+	cl, cerr := s.resolveOAuthClient(req.ProxyID, req.ProxyURL)
+	if cerr != nil {
+		s.fail(c, http.StatusBadRequest, cerr.Error())
+		return
+	}
+	k, info, err := s.Claude.CompleteLoginWithClient(c.Request.Context(), currentUser(c).ID, req.AuthCode, trimOrEmpty(req.Name), cl)
 	if err != nil {
 		s.fail(c, http.StatusBadRequest, err.Error())
 		return
@@ -811,26 +1027,37 @@ func (s *Server) keyKinds(keyIDs []int64) map[int64]string {
 	return kinds
 }
 
-// validateKeyBinding 渠道密钥绑定校验（v1.5.82）：ChatGPT 账号令牌可操作整个
-// ChatGPT 账号，绑到第三方上游即外泄——含 chatgpt 密钥的渠道全部线路必须指向
-// ChatGPT 后端；且不得与常规密钥混绑（两类密钥的端点与请求体互不兼容，
-// 混绑必然有一类请求失败）
+// validateKeyBinding 渠道密钥绑定校验：OAuth 账号令牌（chatgpt / claude）可操作整个账号，
+// 绑到第三方上游即外泄——含 OAuth 密钥的渠道全部线路必须指向对应官方后端；且不得与常规 API 密钥
+// 或其他类型 OAuth 密钥混绑（端点与鉴权头互不兼容）
 func validateKeyBinding(kinds map[int64]string, baseURLs []string) string {
-	chatgptN := 0
+	chatgptN, claudeN := 0, 0
 	for _, kind := range kinds {
-		if kind == store.KeyKindChatGPT {
+		switch kind {
+		case store.KeyKindChatGPT:
 			chatgptN++
+		case store.KeyKindClaude:
+			claudeN++
 		}
 	}
-	if chatgptN == 0 {
-		return ""
+	if chatgptN > 0 {
+		if chatgptN != len(kinds) {
+			return "ChatGPT 账号密钥不能与常规 API 密钥绑定在同一渠道（亦不可与其他类型密钥混绑）"
+		}
+		for _, u := range baseURLs {
+			if !chatgpt.IsBackendURL(u) {
+				return "绑定 ChatGPT 账号密钥的渠道，线路只能是 ChatGPT 后端（https://chatgpt.com/backend-api/codex），当前含：" + u
+			}
+		}
 	}
-	if chatgptN != len(kinds) {
-		return "ChatGPT 账号密钥不能与常规 API 密钥绑定在同一渠道"
-	}
-	for _, u := range baseURLs {
-		if !chatgpt.IsBackendURL(u) {
-			return "绑定 ChatGPT 账号密钥的渠道，线路只能是 ChatGPT 后端（https://chatgpt.com/backend-api/codex），当前含：" + u
+	if claudeN > 0 {
+		if claudeN != len(kinds) {
+			return "Claude 账号密钥不能与常规 API 密钥绑定在同一渠道（亦不可与其他类型密钥混绑）"
+		}
+		for _, u := range baseURLs {
+			if !claude.IsBackendURL(u) {
+				return "绑定 Claude 账号密钥的渠道，线路只能是 Anthropic 官方后端（https://api.anthropic.com），当前含：" + u
+			}
 		}
 	}
 	return ""

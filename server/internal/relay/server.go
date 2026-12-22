@@ -13,6 +13,7 @@ import (
 	"keyway/internal/auth"
 	"keyway/internal/breaker"
 	"keyway/internal/chatgpt"
+	"keyway/internal/claude"
 	"keyway/internal/config"
 	"keyway/internal/httpx"
 	"keyway/internal/probe"
@@ -34,30 +35,29 @@ type Server struct {
 	Breaker *breaker.Engine
 	Probe   *probe.Engine    // 按需线路预热（line_stats 缺失/过期时异步补测）
 	ChatGPT *chatgpt.Manager // ChatGPT 账号令牌管理（kind=chatgpt 密钥取有效 access_token，v1.5.81）
+	Claude  *claude.Manager  // Claude 账号令牌管理（kind=claude 密钥取有效 access_token）
 
 	pool httpx.Pool
 	rr   map[int64]int64 // round_robin 渠道计数
 	rrMu sync.Mutex
 }
 
-func NewServer(st *store.Store, secret string, a *auth.Service, r *routing.Service, w *usage.Writer, pm *proxyman.Manager, cfg config.Config, bk *breaker.Engine, pb *probe.Engine, cg *chatgpt.Manager) *Server {
+func NewServer(st *store.Store, secret string, a *auth.Service, r *routing.Service, w *usage.Writer, pm *proxyman.Manager, cfg config.Config, bk *breaker.Engine, pb *probe.Engine, cg *chatgpt.Manager, cl *claude.Manager) *Server {
 	return &Server{
-		Store: st, Secret: secret, Auth: a, Routing: r, Logs: w, PM: pm, Cfg: cfg, Breaker: bk, Probe: pb, ChatGPT: cg,
+		Store: st, Secret: secret, Auth: a, Routing: r, Logs: w, PM: pm, Cfg: cfg, Breaker: bk, Probe: pb, ChatGPT: cg, Claude: cl,
 		pool: *httpx.NewPool(cfg.ResponseHeaderTimeoutSec),
 		rr:   map[int64]int64{},
 	}
 }
 
-// withoutChatGPTKeys 剔除候选渠道中的 chatgpt 密钥（ChatGPT 后端 responses-only，
-// chat/completions/messages 等端点对其必然失败），剔除后无密钥的渠道整体去掉。
-// 渠道保存已禁止混绑（v1.5.82），这里按密钥过滤兼顾存量混绑数据；返回副本，
-// 不改动调用方持有的 ResolvedChannel
-func withoutChatGPTKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
+// filterKeyKinds 剔除候选渠道中不兼容当前端点的密钥类型，剔除后无密钥的渠道整体去掉。
+// 返回副本，不改动调用方持有的 ResolvedChannel
+func filterKeyKinds(rcs []*routing.ResolvedChannel, exclude func(ch *store.Channel, k *store.Key) bool) []*routing.ResolvedChannel {
 	out := make([]*routing.ResolvedChannel, 0, len(rcs))
 	for _, rc := range rcs {
 		keys := make([]*store.Key, 0, len(rc.Keys))
 		for _, k := range rc.Keys {
-			if k.Kind != store.KeyKindChatGPT {
+			if !exclude(rc.Channel, k) {
 				keys = append(keys, k)
 			}
 		}
@@ -73,6 +73,47 @@ func withoutChatGPTKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChann
 		out = append(out, &cp)
 	}
 	return out
+}
+
+// withoutChatGPTKeys 剔除 chatgpt 密钥（ChatGPT 后端 responses-only）
+func withoutChatGPTKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
+	return filterKeyKinds(rcs, func(_ *store.Channel, k *store.Key) bool {
+		return k.Kind == store.KeyKindChatGPT
+	})
+}
+
+// withoutClaudeKeys 剔除 claude 密钥（Anthropic 官方后端仅服务 Anthropic Messages 协议）
+func withoutClaudeKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
+	return filterKeyKinds(rcs, func(_ *store.Channel, k *store.Key) bool {
+		return k.Kind == store.KeyKindClaude
+	})
+}
+
+// withoutOAuthKeys 剔除所有 OAuth 账号密钥（仅服务常规 API 密钥的端点使用）
+func withoutOAuthKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
+	return filterKeyKinds(rcs, func(_ *store.Channel, k *store.Key) bool {
+		return store.IsOAuthKey(k.Kind)
+	})
+}
+
+// filterForRelay 按入站协议与渠道出站协议过滤不兼容的 OAuth 密钥：
+//   - chatgpt 密钥只服务 /responses，核心管线全部剔除；
+//   - claude 密钥只服务出站协议为 anthropic 的请求（anthropic 入站直透或 convert→anthropic；
+//     openai 入站仅当渠道为 convert→anthropic 时可用）
+func filterForRelay(rcs []*routing.ResolvedChannel, inbound string) []*routing.ResolvedChannel {
+	return filterKeyKinds(rcs, func(ch *store.Channel, k *store.Key) bool {
+		if k.Kind == store.KeyKindChatGPT {
+			return true
+		}
+		if k.Kind == store.KeyKindClaude {
+			outbound := inbound
+			if ch.ForwardMode == "convert" && ch.Type != "" {
+				outbound = ch.Type
+			}
+			return outbound != "anthropic"
+		}
+		return false
+	})
 }
 
 // ---------- 鉴权中间件 ----------

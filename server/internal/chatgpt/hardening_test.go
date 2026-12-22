@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -340,7 +341,10 @@ func TestIsBackendURL(t *testing.T) {
 	}{
 		{"https://chatgpt.com/backend-api/codex", true},
 		{"https://ChatGPT.com/backend-api/codex/", true},
-		{"http://chatgpt.com/backend-api/codex", false}, // 明文 http 不发令牌
+		{"https://chatgpt.com:443/backend-api/codex", true},
+		{"https://chatgpt.com:8443/backend-api/codex", false},  // 非标准端口拒绝
+		{"https://chatgpt.com/other-path", false},              // 非 codex 路径拒绝
+		{"http://chatgpt.com/backend-api/codex", false},        // 明文 http 不发令牌
 		{"https://chatgpt.com.evil.example/backend-api/codex", false},
 		{"https://evil.example/?u=https://chatgpt.com", false},
 		{"https://api.openai.com/v1", false},
@@ -418,4 +422,201 @@ func TestUsageLimitReset(t *testing.T) {
 func itoa(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// 回归测试：软过期刷新成功后必须重置 RefreshedAt，否则 7h 后每次请求都会触发刷新
+func TestRefreshUpdatesRefreshedAt(t *testing.T) {
+	st := setupStore(t)
+	secret := strings.Repeat("k", 32)
+	calls := 0
+	var mu sync.Mutex
+	access := signJWT(t, testClaims(time.Now().Add(72*time.Hour).Unix()))
+	m := newTestManager(t, st, secret, tokenEndpoint(t, &mu, &calls, access, "rt-new", 86400))
+
+	// RefreshedAt 在 8 小时前（已软过期），但 JWT exp 还有 3 天
+	oldRefreshedAt := time.Now().Add(-8 * time.Hour).Unix()
+	k := seedKey(t, st, secret, Bundle{
+		AccessToken: "old-access", RefreshToken: "rt-old",
+		AccountID: "acct-0123456789", ExpiresAt: time.Now().Add(72 * time.Hour).Unix(),
+		RefreshedAt: oldRefreshedAt,
+	})
+
+	tok1, _, err := m.EnsureFresh(context.Background(), k, nil)
+	if err != nil || tok1 != access {
+		t.Fatalf("首次软过期刷新失败: tok=%q err=%v", tok1, err)
+	}
+	b, freshRow := storedBundle(t, st, secret, k.ID)
+	if b.RefreshedAt <= oldRefreshedAt {
+		t.Fatalf("刷新后必须更新 RefreshedAt: old=%d new=%d", oldRefreshedAt, b.RefreshedAt)
+	}
+	// 用刷新后的行再次调用 EnsureFresh，不应再触发网络刷新
+	tok2, _, err := m.EnsureFresh(context.Background(), &freshRow, nil)
+	if err != nil || tok2 != access {
+		t.Fatalf("刷新后二次获取失败: tok=%q err=%v", tok2, err)
+	}
+	mu.Lock()
+	n := calls
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("软过期刷新后不应再次触发刷新，实际调用 %d 次", n)
+	}
+}
+
+// 回归测试：4xx 死令牌退避期间，ForceRefresh 与 EnsureFresh 均须遵守退避，仅 RefreshNow 可突破
+func TestForceRefreshRespectsDeadBackoff(t *testing.T) {
+	st := setupStore(t)
+	secret := strings.Repeat("k", 32)
+	calls := 0
+	var mu sync.Mutex
+	m := newTestManager(t, st, secret, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"revoked"}`))
+	})
+	// exp 未到期但上游返回 401 的场景
+	k := seedKey(t, st, secret, Bundle{
+		AccessToken: "revoked-access", RefreshToken: "rt-dead",
+		AccountID: "acct", ExpiresAt: time.Now().Add(24 * time.Hour).Unix(),
+		RefreshedAt: time.Now().Unix(),
+	})
+
+	if _, _, err := m.ForceRefresh(context.Background(), k, nil); err == nil {
+		t.Fatal("第一次 ForceRefresh 应失败")
+	}
+	// 退避期内再次 ForceRefresh / EnsureFresh 均应直接短路，不打令牌端点
+	if _, _, err := m.ForceRefresh(context.Background(), k, nil); err == nil {
+		t.Fatal("退避期内 ForceRefresh 应返回错误")
+	}
+	if _, _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
+		t.Fatal("死令牌退避期内 EnsureFresh 应直接短路报错")
+	}
+	mu.Lock()
+	n := calls
+	mu.Unlock()
+	if n != 1 {
+		t.Fatalf("退避期内不应重复打令牌端点，实际 %d 次", n)
+	}
+	// 手动 RefreshNow 仍可突破退避
+	_ = m.RefreshNow(context.Background(), k)
+	mu.Lock()
+	n2 := calls
+	mu.Unlock()
+	if n2 != 2 {
+		t.Fatalf("手动 RefreshNow 应允许突破退避，实际累计 %d 次", n2)
+	}
+}
+
+// 设备码登录全流程：申请 user_code → 403 pending → 429 调大间隔 → 200 换令牌落库
+func TestDeviceLoginFlow(t *testing.T) {
+	st := setupStore(t)
+	secret := strings.Repeat("k", 32)
+	access := signJWT(t, testClaims(time.Now().Add(24*time.Hour).Unix()))
+
+	var mu sync.Mutex
+	pollStep := 0
+	var gotRedirectURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/deviceauth/usercode":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_auth_id": "da-123",
+				"user_code":      "ABCD-9876",
+				"interval":       "5",
+				"expires_in":     900,
+			})
+		case "/deviceauth/token":
+			mu.Lock()
+			pollStep++
+			step := pollStep
+			mu.Unlock()
+			if step == 1 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			if step == 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"authorization_code": "dev-code-ok",
+				"code_verifier":      "dev-verifier-ok",
+			})
+		case "/oauth/token":
+			_ = r.ParseForm()
+			gotRedirectURI = r.PostForm.Get("redirect_uri")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  access,
+				"refresh_token": "rt-device",
+				"expires_in":    86400,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	oldUserCode, oldDevToken, oldToken := DeviceUserCodeURL, DeviceTokenURL, TokenURL
+	DeviceUserCodeURL = srv.URL + "/deviceauth/usercode"
+	DeviceTokenURL = srv.URL + "/deviceauth/token"
+	TokenURL = srv.URL + "/oauth/token"
+	t.Cleanup(func() {
+		DeviceUserCodeURL, DeviceTokenURL, TokenURL = oldUserCode, oldDevToken, oldToken
+	})
+
+	m := NewManager(st, secret)
+	sess, err := m.StartDeviceLogin(context.Background(), 9, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.UserCode != "ABCD-9876" || sess.Interval != 5 || sess.VerificationURL != DeviceVerifyURL {
+		t.Fatalf("设备码会话字段异常: %+v", sess)
+	}
+
+	// 跨用户轮询必须拒绝
+	if _, err := m.PollDeviceLogin(context.Background(), 10, sess.SessionID, "", nil); err == nil {
+		t.Fatal("跨用户轮询设备会话应被拒绝")
+	}
+
+	// 第一次：403 → pending
+	r1, err := m.PollDeviceLogin(context.Background(), 9, sess.SessionID, "", nil)
+	if err != nil || r1.Status != "pending" {
+		t.Fatalf("首次轮询应 pending: %+v %v", r1, err)
+	}
+	// 立即再次轮询应被服务端节流直接返回 pending（不增加 pollStep）
+	rThrottle, err := m.PollDeviceLogin(context.Background(), 9, sess.SessionID, "", nil)
+	if err != nil || rThrottle.Status != "pending" {
+		t.Fatalf("节流期轮询应 pending: %+v %v", rThrottle, err)
+	}
+	mu.Lock()
+	if pollStep != 1 {
+		t.Fatalf("节流应拦截高频轮询，实际打上游 %d 次", pollStep)
+	}
+	mu.Unlock()
+
+	// 模拟经过轮询间隔：第二次 429 → interval 调大到 10
+	m.mu.Lock()
+	m.devicePending[sess.SessionID].LastPollAt = time.Now().Add(-10 * time.Second)
+	m.mu.Unlock()
+	r2, err := m.PollDeviceLogin(context.Background(), 9, sess.SessionID, "", nil)
+	if err != nil || r2.Status != "pending" || r2.Interval != 10 {
+		t.Fatalf("429 后应调大间隔到 10: %+v %v", r2, err)
+	}
+
+	// 模拟经过间隔：第三次 200 → 自动换取 token 并建密钥
+	m.mu.Lock()
+	m.devicePending[sess.SessionID].LastPollAt = time.Now().Add(-15 * time.Second)
+	m.mu.Unlock()
+	r3, err := m.PollDeviceLogin(context.Background(), 9, sess.SessionID, "my-device-key", nil)
+	if err != nil || r3.Status != "completed" || r3.Key == nil || r3.Key.Name != "my-device-key" {
+		t.Fatalf("设备登录应完成建密钥: %+v %v", r3, err)
+	}
+	if gotRedirectURI != DeviceCallbackURI {
+		t.Fatalf("设备换令牌 redirect_uri 不符: %q", gotRedirectURI)
+	}
+	b, _ := storedBundle(t, st, secret, r3.Key.ID)
+	if b.RefreshToken != "rt-device" || b.RefreshedAt <= 0 {
+		t.Fatalf("落库 Bundle 异常: %+v", b)
+	}
 }

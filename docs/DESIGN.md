@@ -1,6 +1,17 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.82（与 PRD v1.5.86 对应，**Gemini 流式兼容性**。原生入站过滤 SSE 注释，
+- 版本：v1.83（与 PRD v1.5.87 对应，**OAuth 安全加固、ChatGPT 设备码登录与 Claude 账号接入**——
+  ① `relay.copyForwardHeaders` 剥离全部客户端真实 IP/反代头（`X-Forwarded-*`、`X-Real-IP`、
+  `Forwarded`、`CF-*`、`True-Client-IP`、`Via`）与 `Cookie`/`Origin`/`Referer`/hop-by-hop 头；
+  `httpx.safeCheckRedirect` 跨域剥离全部敏感头；`chatgpt.IsBackendURL` 收紧端口与
+  `/backend-api/codex` 路径校验；`doRefresh` 修复漏写 `RefreshedAt`；`ForceRefresh`/
+  `EnsureFresh` 遵守死令牌退避；`probe.ProbeKeys` 遵循渠道 `proxy_policy`；
+  ② `internal/chatgpt` 新增 Device Auth（`StartDeviceLogin` / `PollDeviceLogin`，服务端按
+  `interval` 节流轮询），登录与刷新支持公共代理/自定义代理出口（新增 `GET /api/proxies`）；
+  ③ 新增 `internal/claude` 包（`kind=claude`，Claude Code 官方远程授权码 PKCE 流程、
+  `EnsureFresh`/`ForceRefresh`、`Bearer` + `anthropic-beta: oauth-2025-04-20` 注入、
+  `claude.IsBackendURL` 限制仅发往 `api.anthropic.com`）；详见 §10.5）。
+  前版 v1.82（与 PRD v1.5.86 对应，**Gemini 流式兼容性**。原生入站过滤 SSE 注释，
   停发网关保活和超时注释，详见 §7）。
   前版 v1.81（与 PRD v1.5.85 对应；**图片生成透传**——`registerRelay` 新增
   `/images/generations`，复用 `HandleOpenAIPassthrough`，无流式与用量解析）；
@@ -1579,6 +1590,37 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
 - **登录会话**：单用户待完成会话上限 5 个（超出淘汰最早的）；显式命名撞名如实报错，
   自动命名撞名加随机后缀；邮箱取 access_token 的 email / profile claim，其次 id_token
 
+- **ChatGPT 设备码登录（v1.5.87，默认推荐）**：
+  - `POST /api/chatgpt/login/device/start`（可选 `{proxyId?, proxyUrl?}`）：服务端调用
+    `POST https://auth.openai.com/api/accounts/deviceauth/usercode`，返回 `sessionId`、
+    `userCode`、`verificationUrl`（`https://auth.openai.com/codex/device`）、`interval` 与过期时间；
+  - `POST /api/chatgpt/login/device/poll`（`{sessionId, name?, proxyId?, proxyUrl?}`）：服务端按
+    `interval` 节流轮询 `POST https://auth.openai.com/api/accounts/deviceauth/token`（403/404 为
+    pending、429 调大间隔、200 拿 `authorization_code` + `code_verifier` 后换取 `/oauth/token`
+    并落库 `kind=chatgpt`）；原 PKCE 回调模式保留作备用，均支持代理出口选择。
+- **Claude 账号 OAuth 登录（v1.5.87，`internal/claude`）**：
+  - `POST /api/claude/login/start`：生成 PKCE 授权链接
+    `https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&redirect_uri=https://platform.claude.com/oauth/code/callback&...`；
+    用户在官方回调页直接复制页面展示的 `code#state`（无需本地端口）；
+  - `POST /api/claude/login/complete`（`{authCode, name?, proxyId?, proxyUrl?}`）：兼容
+    `code#state`、完整回调 URL 或单会话纯 `code`，调用 `POST https://platform.claude.com/v1/oauth/token`
+    换取令牌，尽力拉取 `GET https://api.anthropic.com/api/oauth/profile` 补齐邮箱与订阅类型，
+    加密落库 `kind=claude`；
+  - 出站仅允许 `claude.IsBackendURL`（`https://api.anthropic.com`），渠道禁混绑；转发至
+    Anthropic 协议出站时由 `claude.ApplyHeaders` 删除 `x-api-key`、注入 `Authorization: Bearer`
+    并合并 `anthropic-beta: oauth-2025-04-20`；自动刷新与 401 自愈同 ChatGPT 策略；跳过预热与矩阵探测，
+    导出导入不迁移令牌。
+- **安全与隐私加固（v1.5.87）**：
+  - `relay.copyForwardHeaders` 剥离 `X-Forwarded-*`、`X-Real-IP`、`Forwarded`、`CF-*`、
+    `True-Client-IP`、`Via`、`Cookie`、`Origin`、`Referer`、`X-Keyway-CSRF`、`Sec-Fetch-*`、
+    `Sec-Ch-*` 及全部 RFC 7230 hop-by-hop 头，防止向 OpenAI/Anthropic 等上游透传用户真实 IP
+    或泄露 `keyway_session` Cookie；
+  - `httpx.safeCheckRedirect` 在跨域或协议变化时剥离 `Authorization`、`x-api-key`、
+    `x-goog-api-key`、`chatgpt-account-id`、`Cookie`、`Proxy-Authorization`；
+  - `doRefresh` 刷新成功后重置 `RefreshedAt`（修复 7h 后每次请求重复刷新 Bug）；`ForceRefresh` 与
+    `EnsureFresh` 遵守死令牌退避（仅控制台手动刷新无视退避，且手动刷新自动复用绑定渠道的首选代理）；
+  - `probe.ProbeKeys` 改由 `pm.Paths` 取渠道首选路径，严格遵循 `proxy_only` 策略。
+
 ## 11. API 设计
 
 ### 11.1 控制台 `/api`（会话鉴权 + CSRF 头）
@@ -1590,9 +1632,11 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
 | GET /api/auth/feishu/url；PUT /api/auth/feishu/bind | 登录跳转 / 绑定解绑 |
 | GET/POST/PUT/DELETE /api/keys[/:id] | 密钥池 CRUD |
 | PUT /api/keys/:id/status | 密钥启用/停用（停用后不参与渠道轮换） |
-| POST /api/keys/chatgpt/login/start | 发起 ChatGPT 账号登录：返回 PKCE 授权链接（待完成会话存内存 10 分钟，v1.5.81） |
-| POST /api/keys/chatgpt/login/complete | 完成登录：`{callbackUrl, name?}`，解析 code+state 换令牌建 kind=chatgpt 密钥（v1.5.81） |
-| POST /api/keys/:id/refresh | 手动刷新 chatgpt 密钥令牌（v1.5.81） |
+| PUT /api/keys/:id/refresh | 手动刷新 ChatGPT / Claude OAuth 密钥令牌（支持可选代理参数；缺省自动复用渠道首选代理） |
+| GET /api/proxies | 用户只读公共代理摘要列表（仅 id/name/note，供 OAuth 登录选择出口，v1.5.87） |
+| POST /api/chatgpt/login/device/start；POST /api/chatgpt/login/device/poll | ChatGPT 设备码登录（默认推荐，支持代理出口与服务端轮询节流，v1.5.87） |
+| POST /api/chatgpt/login/start；POST /api/chatgpt/login/complete | ChatGPT PKCE 回调链接登录（备用，支持代理出口，v1.5.81/87） |
+| POST /api/claude/login/start；POST /api/claude/login/complete | Claude 官方远程授权码登录（PKCE + `code#state`，支持代理出口，v1.5.87） |
 | GET/POST/PUT/DELETE /api/channels[/:id] | 渠道 CRUD（POST 支持可选 from_template_id：校验模板并计数，见 §9） |
 | GET /api/channels | 读取渠道及其模型列表（模型管理页数据源） |
 | GET /api/models/catalog | 全局模型目录（启用项，用户点选数据源，只读） |

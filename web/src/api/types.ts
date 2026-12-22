@@ -13,8 +13,8 @@ export interface ApiKey {
   name: string
   note: string
   status: number
-  kind: 'api' | 'chatgpt'
-  /** chatgpt 密钥附加展示字段（不含任何令牌明文） */
+  kind: 'api' | 'chatgpt' | 'claude'
+  /** chatgpt / claude 账号密钥附加展示字段（不含任何令牌明文） */
   accountId?: string
   plan?: string
   email?: string
@@ -22,6 +22,39 @@ export interface ApiKey {
   lastError: string
   cooldownUntil: number
   createdAt: string
+}
+
+export interface PublicProxy {
+  id: number
+  name: string
+  note?: string
+}
+
+export interface OAuthProxyOptions {
+  proxyId?: number
+  proxyUrl?: string
+}
+
+export interface OAuthAccount {
+  accountId: string
+  plan: string
+  email?: string
+  expiresAt: number
+}
+
+export interface DeviceLoginSession {
+  sessionId: string
+  userCode: string
+  verificationUrl: string
+  interval: number
+  expiresAt: number
+}
+
+export interface DevicePollResult {
+  status: 'pending' | 'completed' | 'expired'
+  interval?: number
+  key?: ApiKey
+  account?: OAuthAccount
 }
 
 export interface ApiKeyInput {

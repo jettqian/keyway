@@ -1,12 +1,16 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.86
-- 日期：2026-12-17
+- 版本：v1.5.87
+- 日期：2026-12-22
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.87：**OAuth 登录转发安全加固、ChatGPT 设备码登录与 Claude 账号接入**（FR-K9~K12，§5.2）——
+>   ① **安全与漏洞修复**：`copyForwardHeaders` 彻底剥离反代/边缘注入的客户端真实 IP 头（`X-Forwarded-*`、`X-Real-IP`、`Forwarded`、`CF-*`、`True-Client-IP`、`Via`）以及 `Cookie`、`Origin`、`Referer`、`Sec-Fetch-*`、hop-by-hop 头，防止向 OpenAI/Anthropic 等上游泄露用户真实 IP 与 `keyway_session` Cookie；修复 `doRefresh` 漏更新 `RefreshedAt` 导致 7 小时后每次请求重复刷新令牌的 Bug；修复 401 自愈 `ForceRefresh` 与 `EnsureFresh` 绕过死令牌退避的问题；`ProbeKeys` 改为遵循渠道 `proxy_policy`，不再绕过 `proxy_only` 直连暴露服务器 IP；`httpx` 跨域重定向剥离全部敏感头；`chatgpt.IsBackendURL` 额外校验标准端口与 `/backend-api/codex` 路径前缀；
+>   ② **ChatGPT 设备码登录（Device Auth）**：默认采用 OpenAI Codex 官方设备码登录流程（`auth.openai.com/api/accounts/deviceauth/usercode` → `auth.openai.com/codex/device` → 服务端节流轮询换取 OAuth 令牌），无需 `localhost:1455` 报错页与手工复制回调 URL；保留原 PKCE 回调链接作为备用模式；登录与刷新支持选择已有公共代理或自定义代理（`GET /api/proxies`），手动刷新自动复用绑定渠道的首选代理；
+>   ③ **Claude 账号 OAuth 登录接入**：密钥池新增 `kind=claude`，复用 Claude Code 官方 PKCE 远程授权码页（`claude.com/cai/oauth/authorize` → `platform.claude.com/oauth/code/callback` 复制 `code#state` → `platform.claude.com/v1/oauth/token`）；转发至 `https://api.anthropic.com` 时自动以 `Authorization: Bearer` 鉴权、删除 `x-api-key` 并合并注入 `anthropic-beta: oauth-2025-04-20`；同样受渠道绑定防外泄（仅限 Anthropic 官方后端、禁混绑）、自动刷新与退避、跳过矩阵预热、导出导入不迁移令牌等完整防护。
 > - v1.5.86：**Gemini 流式兼容性**（FR-R4、A35）——过滤上游 SSE 注释，并停发网关保活和
 >   超时注释，避免 Antigravity CLI 收到 `: PING` 后中断。空闲超时和用量统计保持不变。
 > - v1.5.85：**图片生成透传**（§7.1/§7.2）——新增 `POST /v1/images/generations`（根路径

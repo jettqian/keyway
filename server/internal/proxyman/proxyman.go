@@ -60,6 +60,34 @@ func (m *Manager) Reload() {
 	m.mu.Unlock()
 }
 
+// PublicProxyInfo 面向普通用户的公共代理摘要（不含代理 URL 明文，供登录/刷新时选择出口）
+type PublicProxyInfo struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+	Note string `json:"note,omitempty"`
+}
+
+// ListPublic 返回已启用的公共代理摘要（不含 URL 明文）
+func (m *Manager) ListPublic() []PublicProxyInfo {
+	var proxies []store.Proxy
+	m.store.DB().Where("enabled = 1").Order("id").Find(&proxies)
+	out := make([]PublicProxyInfo, 0, len(proxies))
+	for _, p := range proxies {
+		out = append(out, PublicProxyInfo{ID: p.ID, Name: p.Name, Note: p.Note})
+	}
+	return out
+}
+
+// ResolvePublic 按 ID 解析启用中的公共代理 URL（不存在或已停用返回 false）
+func (m *Manager) ResolvePublic(id int64) (string, bool) {
+	if id <= 0 {
+		return "", false
+	}
+	urls := m.list()
+	u, ok := urls[id]
+	return u, ok
+}
+
 // list 公共代理（缓存 30s）
 func (m *Manager) list() map[int64]string {
 	m.mu.Lock()

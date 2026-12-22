@@ -18,6 +18,7 @@ import (
 
 	"keyway/internal/breaker"
 	"keyway/internal/chatgpt"
+	"keyway/internal/claude"
 	"keyway/internal/convert"
 	"keyway/internal/httpx"
 	"keyway/internal/probe"
@@ -63,8 +64,8 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 			respondOpenAIError(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		// chatgpt 后端无本端点（responses-only）：只用常规密钥
-		candidates := withoutChatGPTKeys(append(matched, defaults...))
+		// chatgpt / claude 后端均无本端点：只用常规 API 密钥
+		candidates := withoutOAuthKeys(append(matched, defaults...))
 		// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图
 		// （否则"唯一可用渠道熔断 + 其余渠道不兼容"会被误判为存在可用候选）
 		viable := make([]*routing.ResolvedChannel, 0, len(candidates))
@@ -170,9 +171,9 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 	reqStart := time.Now()
 	c.Set(ctxEffortKey, reasoningEffortOf("openai", body))
 	// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图（同 completions 管线）
-	// chatgpt 后端仅支持 /responses，绑纯 chatgpt 密钥的渠道对 responses 仍然有效
+	// chatgpt 后端仅支持 /responses；claude 后端仅支持 Anthropic /messages，在此剔除
 	var viable []*routing.ResolvedChannel
-	for _, rc := range append(matched, defaults...) {
+	for _, rc := range withoutClaudeKeys(append(matched, defaults...)) {
 		if rc.Channel.ForwardMode == "convert" && rc.Channel.Type != "openai" {
 			continue
 		}
@@ -434,8 +435,8 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 		respondProtocolError(c, inbound, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// ChatGPT 后端仅支持 responses，其余端点只用常规密钥
-	matched, defaults = withoutChatGPTKeys(matched), withoutChatGPTKeys(defaults)
+	// 剔除与当前出站协议不兼容的 OAuth 密钥：chatgpt 仅服务 /responses，claude 仅服务 anthropic 出站
+	matched, defaults = filterForRelay(matched, inbound), filterForRelay(defaults, inbound)
 	if inbound == "gemini" {
 		matched, defaults = geminiChannels(matched), geminiChannels(defaults)
 	}
@@ -704,8 +705,9 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 		ctx = a.request.Context()
 	}
 	var keyPlain, chatgptAccountID string
-	var refreshClient *http.Client // chatgpt 密钥的刷新客户端（直连 = 管理器默认）
+	var refreshClient *http.Client // OAuth 密钥的刷新客户端（直连 = 管理器默认）
 	isChatGPTKey := a.key.Kind == store.KeyKindChatGPT
+	isClaudeKey := a.key.Kind == store.KeyKindClaude
 	if isChatGPTKey {
 		if !chatgpt.IsBackendURL(url) {
 			return nil, "", fmt.Errorf("%w：%v（拒绝发往 %s）", errKeyUnavailable, chatgpt.ErrNotBackendURL, shortURL(url))
@@ -725,6 +727,25 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 			return nil, "", fmt.Errorf("%w：获取 ChatGPT 有效令牌失败: %v", errKeyUnavailable, ferr)
 		}
 		keyPlain, chatgptAccountID = token, accountID
+	} else if isClaudeKey {
+		if !claude.IsBackendURL(url) {
+			return nil, "", fmt.Errorf("%w：%v（拒绝发往 %s）", errKeyUnavailable, claude.ErrNotBackendURL, shortURL(url))
+		}
+		if s.Claude == nil {
+			return nil, "", fmt.Errorf("%w：Claude 令牌管理器未初始化", errKeyUnavailable)
+		}
+		if a.proxyURL != "" {
+			c, err := s.getClient(a.proxyURL)
+			if err != nil {
+				return nil, "", err
+			}
+			refreshClient = c
+		}
+		token, ferr := s.Claude.EnsureFresh(ctx, a.key, refreshClient)
+		if ferr != nil {
+			return nil, "", fmt.Errorf("%w：获取 Claude 有效令牌失败: %v", errKeyUnavailable, ferr)
+		}
+		keyPlain = token
 	} else {
 		plain, err := routing.DecodeKeyValue(s.Secret, a.key)
 		if err != nil {
@@ -747,7 +768,9 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Del("Authorization")
 		req.Header.Del("x-api-key")
-		if protocol == "gemini" {
+		if isClaudeKey {
+			claude.ApplyHeaders(req.Header, token)
+		} else if protocol == "gemini" {
 			req.Header.Set("x-goog-api-key", token)
 		} else if protocol == "anthropic" {
 			req.Header.Set("x-api-key", token)
@@ -783,9 +806,8 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 	if err != nil {
 		return nil, "", fmt.Errorf("上游连接失败（%s %s）: %w", a.via, shortURL(a.lineURL), err)
 	}
-	// chatgpt 密钥 401 自愈（v1.5.82）：access_token 可能早于软过期被上游提前
-	// 吊销（账号异地重登/风控）——就地强刷一次并原样重发；仍 401 则原样返回，
-	// 交由管线按密钥级错误换下一组合
+	// OAuth 密钥 401 自愈：access_token 可能早于软过期被上游提前吊销——就地强刷一次
+	// （遵守退避保护，防失效账号反复打令牌端点）并原样重发；仍 401 则交由管线按密钥级错误换组合
 	if isChatGPTKey && resp.StatusCode == http.StatusUnauthorized && s.ChatGPT != nil {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
@@ -801,22 +823,78 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 		if err != nil {
 			return nil, "", fmt.Errorf("上游连接失败（%s %s）: %w", a.via, shortURL(a.lineURL), err)
 		}
+	} else if isClaudeKey && resp.StatusCode == http.StatusUnauthorized && s.Claude != nil {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		token2, ferr := s.Claude.ForceRefresh(ctx, a.key, refreshClient)
+		if ferr != nil {
+			return nil, "", fmt.Errorf("%w：401 强制刷新失败: %v", errKeyUnavailable, ferr)
+		}
+		req2, berr := buildReq(token2)
+		if berr != nil {
+			return nil, "", berr
+		}
+		resp, err = client.Do(req2)
+		if err != nil {
+			return nil, "", fmt.Errorf("上游连接失败（%s %s）: %w", a.via, shortURL(a.lineURL), err)
+		}
 	}
 	return resp, keyPlain, nil
 }
 
-// copyForwardHeaders 保留透明转发所需的普通请求头，认证头由网关重新写入。
+// copyForwardHeaders 保留透明转发所需的普通请求头，剥离认证头、hop-by-hop 头、
+// 反代注入的客户端真实 IP/来源头以及浏览器会话头，避免向 OpenAI/Anthropic 等上游
+// 泄露用户真实 IP、网关部署域名或 keyway_session Cookie。
 func copyForwardHeaders(dst, src http.Header) {
+	// 收集 Connection 头动态声明的 hop-by-hop 字段（RFC 7230 §6.1）
+	var connDrop map[string]bool
+	if conns := src.Values("Connection"); len(conns) > 0 {
+		connDrop = map[string]bool{}
+		for _, v := range conns {
+			for _, field := range strings.Split(v, ",") {
+				if f := strings.ToLower(strings.TrimSpace(field)); f != "" {
+					connDrop[f] = true
+				}
+			}
+		}
+	}
 	for name, values := range src {
 		lower := strings.ToLower(name)
-		if lower == "authorization" || lower == "x-api-key" || lower == "x-goog-api-key" || lower == "host" ||
-			lower == "content-length" || lower == "connection" || lower == "accept-encoding" {
+		if shouldStripForwardHeader(lower) || (connDrop != nil && connDrop[lower]) {
 			continue
 		}
 		for _, value := range values {
 			dst.Add(name, value)
 		}
 	}
+}
+
+func shouldStripForwardHeader(lower string) bool {
+	switch lower {
+	// 认证与传输基础头
+	case "authorization", "x-api-key", "x-goog-api-key", "host", "content-length", "accept-encoding":
+		return true
+	// RFC 7230 hop-by-hop 头
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailers", "transfer-encoding", "upgrade":
+		return true
+	// 代理/边缘注入的客户端真实 IP、链路与原始 Host 头（防透传用户真实 IP）
+	case "x-forwarded-for", "x-real-ip", "forwarded", "via",
+		"cf-connecting-ip", "true-client-ip", "cf-ipcountry", "cf-ray", "cf-visitor",
+		"x-client-ip", "x-original-forwarded-for", "fastly-client-ip",
+		"x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-prefix":
+		return true
+	// 浏览器会话与来源头（防泄露 keyway_session Cookie 与控制台来源）
+	case "cookie", "origin", "referer", "x-keyway-csrf":
+		return true
+	}
+	if strings.HasPrefix(lower, "x-forwarded-") ||
+		strings.HasPrefix(lower, "cf-") ||
+		strings.HasPrefix(lower, "sec-fetch-") ||
+		strings.HasPrefix(lower, "sec-ch-") {
+		return true
+	}
+	return false
 }
 
 // streamResponse 流式回写：跨协议走转换器，同协议逐行透传（flush）；公共代理统计出站字节。
