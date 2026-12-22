@@ -1,12 +1,15 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.88
+- 版本：v1.5.89
 - 日期：2026-12-22
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.89 隐私保护修复。默认白名单移除客户端的 `Accept-Language` 和 `Originator`。
+>   审计表按请求显示过滤头数，重试只计一次。大整数在清洗和还原时保持原值。
+>   OpenAI 和 Gemini 的多候选流式输出、并行工具调用按各自的索引还原。
 > - v1.5.88：**独立三层隐私保护模块（参考 magpie 设计）**——新增 `internal/privacy` 模块与控制台
 >   `/privacy`「隐私保护」独立页面，覆盖 OpenAI Chat / Responses / Anthropic Messages / Gemini 原生四条管线：
 >   ① **L1 基础保护（默认开启）**：请求头严格白名单模式（仅放行协议必需头），彻底剥离客户端真实 IP、

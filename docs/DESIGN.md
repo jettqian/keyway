@@ -1,6 +1,9 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.84（与 PRD v1.5.88 对应，**独立三层隐私保护模块 `internal/privacy`**——
+- 版本：v1.85（对应 PRD v1.5.89）。路由前过滤一次请求头并记录过滤数量。重试克隆过滤后的头，
+  默认不传客户端的 `Accept-Language` 与 `Originator`。ChatGPT 后端所需的默认协议头仍由适配器生成。
+  动态 JSON 字段用 `UseNumber` 保持精度。SSE 缓冲按候选、工具或文本片段索引隔离，结束时独立刷出。
+  前版 v1.84（与 PRD v1.5.88 对应，**独立三层隐私保护模块 `internal/privacy`**——
   ① **L1 基础保护（`headers.go`，默认开启）**：请求头严格白名单 + 剥离客户端原 `User-Agent`、
   真实 IP、Cloudflare 访客头、客户端自定义设备标识头与 `Cookie`/`Origin`/`Referer`；
   ② **L2 增强保护（`enhanced.go`）**：清理 `metadata.user_id`/`user`/`safety_identifier`/

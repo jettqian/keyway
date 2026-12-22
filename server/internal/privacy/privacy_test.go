@@ -26,6 +26,7 @@ func TestL1HeaderWhitelistProtection(t *testing.T) {
 	src.Set("Cookie", "keyway_session=top-secret")
 	src.Set("Origin", "https://keyway.local")
 	src.Set("OpenAI-Beta", "responses=experimental")
+	src.Set("Accept-Language", "zh-CN")
 	src.Set("originator", "codex_cli_rs")
 	src.Set("anthropic-version", "2023-06-01")
 	src.Set("anthropic-beta", "prompt-caching-2024-07-31")
@@ -45,7 +46,7 @@ func TestL1HeaderWhitelistProtection(t *testing.T) {
 
 	for _, forbidden := range []string{
 		"Authorization", "X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "CF-IPCountry",
-		"X-Device-ID", "X-Stainless-OS", "X-Claude-Client", "X-Session-ID", "Cookie", "Origin",
+		"X-Device-ID", "X-Stainless-OS", "X-Claude-Client", "X-Session-ID", "Cookie", "Origin", "Originator", "Accept-Language",
 	} {
 		if v := dst.Get(forbidden); v != "" {
 			t.Errorf("头 %s 不应透传，实际=%q", forbidden, v)
@@ -56,7 +57,6 @@ func TestL1HeaderWhitelistProtection(t *testing.T) {
 	}
 	for k, want := range map[string]string{
 		"OpenAI-Beta":       "responses=experimental",
-		"originator":        "codex_cli_rs",
 		"anthropic-version": "2023-06-01",
 		"anthropic-beta":    "prompt-caching-2024-07-31",
 		"X-Custom-Allowed":  "ok",

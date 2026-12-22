@@ -70,7 +70,7 @@ func (e *Engine) getAudit(userID int64) *userAudit {
 
 // RecordEvent 记录一次隐私保护事件（仅有实质清洗或脱敏命中时才入队，零敏感明文）
 func (e *Engine) RecordEvent(userID int64, ev PrivacyEvent) {
-	if ev.TotalMatches == 0 && len(ev.MetadataStripped) == 0 && ev.SystemEnvStripped == 0 && ev.ImageMetaStripped == 0 {
+	if ev.HeadersStripped == 0 && ev.TotalMatches == 0 && len(ev.MetadataStripped) == 0 && ev.SystemEnvStripped == 0 && ev.ImageMetaStripped == 0 {
 		return
 	}
 	a := e.getAudit(userID)
@@ -88,6 +88,9 @@ func (e *Engine) RecordEvent(userID int64, ev PrivacyEvent) {
 	}
 	for _, m := range ev.Matches {
 		a.byCategory[m.Category] += int64(m.Count)
+	}
+	if ev.HeadersStripped > 0 {
+		a.byCategory["HEADER"] += int64(ev.HeadersStripped)
 	}
 	if len(ev.MetadataStripped) > 0 {
 		a.byCategory["METADATA"] += int64(len(ev.MetadataStripped))

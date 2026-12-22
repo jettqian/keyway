@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"keyway/internal/jsonx"
 )
 
 const (
@@ -352,7 +354,7 @@ func (e *Engine) processBodyWithCompiled(userID int64, cp *compiledPolicy, rawBo
 		return &ProcessResult{Body: rawBody, Action: "clean"}, nil
 	}
 	var root map[string]any
-	if err := json.Unmarshal(rawBody, &root); err != nil {
+	if err := jsonx.Decode(rawBody, &root); err != nil {
 		// 非 JSON 对象（罕见）但已开启脱敏：Fail-Closed 拒绝放行
 		return nil, fmt.Errorf("隐私保护要求合法 JSON 请求体: %w", err)
 	}
@@ -375,15 +377,16 @@ func (e *Engine) processBodyWithCompiled(userID int64, cp *compiledPolicy, rawBo
 	}
 
 	// L3 内容保护
-	var rc *redactor
 	if contentOn {
-		res.Action = cp.policy.Content.Action
-		rc = e.newRedactor(userID, cp, dryRun)
+		rc := e.newRedactor(userID, cp, dryRun)
 		applyReplace := cp.policy.Content.Action == ActionRedact
 		changed := rc.walkValue(root, "", applyReplace)
 		matches, total := rc.summaries()
 		res.Matches = matches
 		res.TotalMatches = total
+		if total > 0 {
+			res.Action = cp.policy.Content.Action
+		}
 		if total > 0 && cp.policy.Content.Action == ActionBlock {
 			res.Blocked = true
 			res.BlockReason = blockMessage(matches)

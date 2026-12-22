@@ -99,6 +99,7 @@ func TestE2EPrivacyThreeTiers(t *testing.T) {
 		"model":      "claude-priv",
 		"max_tokens": 128,
 		"stream":     true,
+		"seed":       9007199254740993,
 		"metadata":   map[string]any{"user_id": "user_111_account_222_session_333"},
 		"system": []map[string]any{
 			{"type": "text", "text": "Working directory: /home/alice/project\nPlatform: linux\nShell: /bin/zsh"},
@@ -136,6 +137,9 @@ func TestE2EPrivacyThreeTiers(t *testing.T) {
 			t.Errorf("L1 应剥离 %s，实际=%q", stripped, v)
 		}
 	}
+	if !strings.Contains(body, "9007199254740993") {
+		t.Error("上游未收到原始大整数")
+	}
 	for _, leak := range []string{"user_111_account_222", "Platform: linux", "/bin/zsh", "/home/alice", "git@github.com:alice/private-project.git", secretKey} {
 		if strings.Contains(body, leak) {
 			t.Errorf("L2/L3 应隐藏 %q，但上游收到：%s", leak, body)
@@ -171,6 +175,9 @@ func TestE2EPrivacyThreeTiers(t *testing.T) {
 	}
 	if strings.Contains(aw.Body.String(), secretKey) || strings.Contains(aw.Body.String(), "/home/alice") {
 		t.Fatalf("观测记录绝不应包含任何完整敏感明文: %s", aw.Body.String())
+	}
+	if !strings.Contains(aw.Body.String(), `"headersStripped":7`) {
+		t.Error("应统计 7 个过滤头")
 	}
 	if !strings.Contains(aw.Body.String(), `"totalRequests":1`) {
 		t.Fatalf("观测计数异常: %s", aw.Body.String())

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"keyway/internal/claude"
 	"keyway/internal/convert"
 	"keyway/internal/httpx"
+	"keyway/internal/jsonx"
 	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/routing"
@@ -61,9 +63,7 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 		}
 		token, user := ctxTokenUser(c)
 		// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏）
-		var privSess *privacy.Session
-		var ok bool
-		body, privSess, ok = s.applyPrivacyRequest(c, "openai", probe.Model, body)
+		body, privSess, forward, ok := s.applyPrivacyRequest(c, "openai", probe.Model, body)
 		if !ok {
 			return
 		}
@@ -93,7 +93,10 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 			}
 			upstreamModel := mapModel(rc.Channel, probe.Model)
 			m := map[string]any{}
-			json.Unmarshal(body, &m)
+			if err := jsonx.Decode(body, &m); err != nil {
+				respondOpenAIError(c, http.StatusBadRequest, "非法 JSON: "+err.Error())
+				return
+			}
 			m["model"] = upstreamModel
 			sendBody, _ := json.Marshal(m)
 			tried := false
@@ -104,7 +107,7 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 				}
 				tried = true
 				a.protocol = "openai"
-				a.request = c.Request
+				a.request = forward
 				resp, _, err := s.sendUpstream(a, "POST", httpx.UpstreamEndpoint(a.lineURL, path), sendBody, false)
 				if err != nil {
 					segErr = err.Error()
@@ -167,9 +170,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 	}
 	token, user := ctxTokenUser(c)
 	// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏）
-	var privSess *privacy.Session
-	var ok bool
-	body, privSess, ok = s.applyPrivacyRequest(c, "openai", probe.Model, body)
+	body, privSess, forward, ok := s.applyPrivacyRequest(c, "openai", probe.Model, body)
 	if !ok {
 		return
 	}
@@ -211,7 +212,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 		}
 		upstreamModel := mapModel(rc.Channel, probe.Model)
 		m := map[string]any{}
-		if e := json.Unmarshal(body, &m); e != nil {
+		if e := jsonx.Decode(body, &m); e != nil {
 			respondOpenAIError(c, http.StatusBadRequest, "非法 JSON: "+e.Error())
 			return
 		}
@@ -225,15 +226,14 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 			}
 			tried = true
 			a.protocol = "openai"
-			a.request = c.Request
+			a.request = forward
 			// 按密钥决定出站形态：chatgpt 后端端点无 /v1 段（纯追加拼接
 			// /codex/responses），请求体需规范化（store:false、input 数组，FR-K11）；
 			// 常规密钥维持 /v1 拼接与原样请求体
 			endpoint, reqBody := httpx.UpstreamEndpoint(a.lineURL, "/responses"), sendBody
 			if a.key.Kind == store.KeyKindChatGPT {
 				if chatgptBody == nil {
-					cm := map[string]any{}
-					json.Unmarshal(sendBody, &cm)
+					cm := maps.Clone(m)
 					chatgpt.PrepareRequest(cm)
 					chatgptBody, _ = json.Marshal(cm)
 				}
@@ -449,9 +449,7 @@ func (s *Server) HandleModels(c *gin.Context) {
 func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, gemini geminiEndpoint) {
 	token, user := ctxTokenUser(c)
 	// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏；失败按 Fail-Closed 拦截返回 503）
-	var privSess *privacy.Session
-	var ok bool
-	rawBody, privSess, ok = s.applyPrivacyRequest(c, inbound, model, rawBody)
+	rawBody, privSess, forward, ok := s.applyPrivacyRequest(c, inbound, model, rawBody)
 	if !ok {
 		return
 	}
@@ -517,7 +515,7 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 		if a.rc.Channel.ForwardMode == "convert" {
 			a.protocol = a.rc.Channel.Type
 		}
-		a.request = c.Request
+		a.request = forward
 		upstreamModel := mapModel(a.rc.Channel, model)
 		sendBody, targetURL, dropped, cross, err := s.buildUpstreamRequest(inbound, a.protocol, rawBody, a, upstreamModel, gemini)
 		if err != nil {
@@ -657,7 +655,7 @@ func (s *Server) buildUpstreamRequest(inbound, channelType string, rawBody []byt
 	if inbound == "openai" {
 		if channelType == "openai" {
 			m := map[string]any{}
-			if e := json.Unmarshal(rawBody, &m); e != nil {
+			if e := jsonx.Decode(rawBody, &m); e != nil {
 				return nil, "", nil, false, fmt.Errorf("非法 JSON: %w", e)
 			}
 			m["model"] = upstreamModel
@@ -683,7 +681,7 @@ func (s *Server) buildUpstreamRequest(inbound, channelType string, rawBody []byt
 	// anthropic 入站
 	if channelType == "anthropic" {
 		m := map[string]any{}
-		if e := json.Unmarshal(rawBody, &m); e != nil {
+		if e := jsonx.Decode(rawBody, &m); e != nil {
 			return nil, "", nil, false, fmt.Errorf("非法 JSON: %w", e)
 		}
 		m["model"] = upstreamModel
@@ -789,8 +787,8 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 			return nil, err
 		}
 		if a.request != nil {
-			if s.Privacy != nil && a.rc != nil && a.rc.Channel != nil {
-				s.Privacy.FilterHeaders(a.rc.Channel.UserID, req.Header, a.request.Header)
+			if s.Privacy != nil {
+				req.Header = a.request.Header.Clone()
 			} else {
 				copyForwardHeaders(req.Header, a.request.Header)
 			}
@@ -1230,31 +1228,36 @@ func (s *Server) bodyResponse(c *gin.Context, a attempt, inbound string, resp *h
 	return u, ttft, time.Since(reqStart).Milliseconds()
 }
 
-// applyPrivacyRequest 执行 L2 增强保护 + L3 内容保护；
+// applyPrivacyRequest 过滤请求头并执行 L2、L3 保护。
 // 若引擎异常按 Fail-Closed 返回 503；若策略为 block 且命中返回 400；
-// 正常处理后返回脱敏请求体及响应侧还原会话。
-func (s *Server) applyPrivacyRequest(c *gin.Context, inbound, model string, rawBody []byte) ([]byte, *privacy.Session, bool) {
+// 返回脱敏请求体、响应还原会话与过滤后的转发请求。
+func (s *Server) applyPrivacyRequest(c *gin.Context, inbound, model string, rawBody []byte) ([]byte, *privacy.Session, *http.Request, bool) {
 	if s.Privacy == nil {
-		return rawBody, nil, true
+		return rawBody, nil, c.Request, true
 	}
 	_, user := ctxTokenUser(c)
 	if user == nil {
-		return rawBody, nil, true
+		respondProtocolError(c, inbound, http.StatusUnauthorized, "缺少用户身份")
+		return nil, nil, nil, false
 	}
-	res, err := s.Privacy.ProcessRequestBody(user.ID, inbound, model, rawBody, 0)
+	// 在路由与重试之前过滤一次，所有尝试共用同一份请求头快照。
+	forward := c.Request.WithContext(c.Request.Context())
+	forward.Header = make(http.Header)
+	stripped := s.Privacy.FilterHeaders(user.ID, forward.Header, c.Request.Header)
+	res, err := s.Privacy.ProcessRequestBody(user.ID, inbound, model, rawBody, stripped)
 	if err != nil {
 		respondProtocolError(c, inbound, http.StatusServiceUnavailable, "隐私保护处理失败，已拦截请求避免明文外泄："+err.Error())
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	if res.Blocked {
 		respondProtocolError(c, inbound, http.StatusBadRequest, res.BlockReason)
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	if res.TotalMatches > 0 || len(res.MetadataStripped) > 0 || res.SystemEnvStripped > 0 || res.ImageMetaStripped > 0 {
 		c.Header("X-Keyway-Privacy", fmt.Sprintf("action=%s;matches=%d;meta=%d;sysenv=%d;img=%d",
 			res.Action, res.TotalMatches, len(res.MetadataStripped), res.SystemEnvStripped, res.ImageMetaStripped))
 	}
-	return res.Body, res.Session, true
+	return res.Body, res.Session, forward, true
 }
 
 // ---------- 辅助 ----------

@@ -888,6 +888,12 @@ const PrivacyPage: React.FC = () => {
                         render: (a: string) => actionTag(a),
                       },
                       {
+                        title: t('privacy.colL1'),
+                        dataIndex: 'headersStripped',
+                        align: 'right',
+                        width: 130,
+                      },
+                      {
                         title: t('privacy.colL2'),
                         width: 220,
                         render: (_, ev) => (

@@ -3,7 +3,13 @@ package privacy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"maps"
+	"sort"
+	"strconv"
 	"strings"
+
+	"keyway/internal/jsonx"
 )
 
 const maxPlaceholderLen = 40 // "{{CATEGORY_24_CHARS_12345678}}"
@@ -30,7 +36,7 @@ func (s *Session) RestoreBody(body []byte, contentType string) []byte {
 	}
 	if strings.Contains(strings.ToLower(contentType), "json") || bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
 		var doc any
-		if json.Unmarshal(body, &doc) == nil {
+		if jsonx.Decode(body, &doc) == nil {
 			if restoreJSONValue(doc, s) {
 				if out, err := json.Marshal(doc); err == nil {
 					return out
@@ -101,12 +107,8 @@ func restoreJSONValue(v any, s *Session) bool {
 // ---------- 流式 SSE 跨帧还原器（支持正文与工具调用参数跨 chunk 拼接还原） ----------
 
 type pendingDelta struct {
-	buf        string
-	nestedJSON bool
-	template   map[string]any // 最近一帧的 JSON 模板，用于结束时把未闭合的普通 "{{" 原样吐出
-	prefix     []byte         // "data: "
-	suffix     []byte         // "\n" 或 "\r\n"
-	setter     func(m map[string]any, text string)
+	buf  string
+	line []byte // 只含待输出片段，避免在流结束时重复输出其他候选或工具调用
 }
 
 // StreamRestorer SSE 响应流还原器：
@@ -132,7 +134,7 @@ func NewStreamRestorer(s *Session) *StreamRestorer {
 }
 
 // FeedLine 喂入一行 SSE 原始字节，返回应立即写给客户端的 0 条、1 条或多条 SSE 行。
-// 当该帧文本恰好是未闭合占位符前缀（如 "{{" 或 "{{API_KEY_"）时，可能返回 nil 暂缓，
+// 当该帧文本恰好是未闭合占位符前缀（如 "{{" 或 "{{API_KEY_"）时，暂缓输出该字段的未完成部分，
 // 待下一帧拼齐后一并还原吐出。
 func (r *StreamRestorer) FeedLine(line []byte) [][]byte {
 	if r == nil || len(line) == 0 {
@@ -156,7 +158,7 @@ func (r *StreamRestorer) FeedLine(line []byte) [][]byte {
 	}
 
 	var obj map[string]any
-	if err := json.Unmarshal(payload, &obj); err != nil {
+	if err := jsonx.Decode(payload, &obj); err != nil {
 		// 非 JSON data 行：按纯文本直接还原
 		if bytes.Contains(payload, []byte("{{")) {
 			out := r.session.RestoreText(string(payload))
@@ -165,9 +167,8 @@ func (r *StreamRestorer) FeedLine(line []byte) [][]byte {
 		return [][]byte{line}
 	}
 
-	// 尝试提取已知协议的流式 delta 文本通道
-	if key, text, nestedJSON, setter, ok := extractDelta(obj); ok {
-		return r.handleDelta(key, text, nestedJSON, obj, prefix, suffix, setter)
+	if out, ok := r.restoreDeltas(obj, prefix, suffix); ok {
+		return out
 	}
 
 	// 非 delta 事件（如 content_block_stop / message_stop / response.completed）：
@@ -191,67 +192,23 @@ func (r *StreamRestorer) Flush() [][]byte {
 	if r == nil || len(r.streams) == 0 {
 		return nil
 	}
-	var out [][]byte
-	for key, pd := range r.streams {
-		if pd.buf != "" && pd.template != nil && pd.setter != nil {
-			var text string
-			if pd.nestedJSON {
-				text = r.session.RestoreTextInJSONString(pd.buf)
-			} else {
-				text = r.session.RestoreText(pd.buf)
-			}
-			pd.setter(pd.template, text)
-			if encoded, err := json.Marshal(pd.template); err == nil {
-				out = append(out, joinSSE(pd.prefix, encoded, pd.suffix))
-			}
+	return r.flushPrefix("")
+}
+
+func (r *StreamRestorer) flushPrefix(prefix string) [][]byte {
+	var keys []string
+	for key := range r.streams {
+		if strings.HasPrefix(key, prefix) {
+			keys = append(keys, key)
 		}
+	}
+	sort.Strings(keys)
+	var out [][]byte
+	for _, key := range keys {
+		out = append(out, append(r.streams[key].line, '\n'))
 		delete(r.streams, key)
 	}
 	return out
-}
-
-func (r *StreamRestorer) handleDelta(key, text string, nestedJSON bool, obj map[string]any, prefix, suffix []byte, setter func(map[string]any, string)) [][]byte {
-	pd := r.streams[key]
-	if pd == nil {
-		pd = &pendingDelta{nestedJSON: nestedJSON}
-		r.streams[key] = pd
-	}
-	combined := pd.buf + text
-	if combined == "" {
-		// 空 delta（如首帧 role）直接原样透传
-		return [][]byte{reencodeSSE(obj, prefix, suffix)}
-	}
-	// 先还原所有已闭合的占位符（嵌套 JSON 工具参数做内层 JSON 转义）
-	if nestedJSON {
-		combined = r.session.RestoreTextInJSONString(combined)
-	} else {
-		combined = r.session.RestoreText(combined)
-	}
-	// 检查尾部是否存在可能尚未闭合的占位符前缀（如 "{"、"{{"、"{{API_KEY_a1b"）
-	holdIdx := trailingPlaceholderPrefix(combined)
-	if holdIdx < len(combined) {
-		emit := combined[:holdIdx]
-		pd.buf = combined[holdIdx:]
-		pd.nestedJSON = nestedJSON
-		pd.template = obj
-		pd.prefix = append([]byte(nil), prefix...)
-		pd.suffix = append([]byte(nil), suffix...)
-		pd.setter = setter
-		if emit == "" {
-			return nil // 整帧都属于待拼齐前缀，暂缓等待下一帧
-		}
-		setter(obj, emit)
-		return [][]byte{reencodeSSE(obj, prefix, suffix)}
-	}
-
-	pd.buf = ""
-	pd.template = nil
-	if combined == text {
-		// 未发生任何变化且无缓冲，直接原样写出
-		return [][]byte{reencodeSSE(obj, prefix, suffix)}
-	}
-	setter(obj, combined)
-	return [][]byte{reencodeSSE(obj, prefix, suffix)}
 }
 
 // trailingPlaceholderPrefix 返回 s 末尾可能是未闭合占位符 {{CATEGORY_hex8}} 的起始下标；
@@ -306,139 +263,127 @@ func shouldFlushBeforeEvent(obj map[string]any) bool {
 			return true
 		}
 	}
-	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
-		if ch, ok := choices[0].(map[string]any); ok {
-			if fr, ok := ch["finish_reason"].(string); ok && fr != "" {
-				return true
-			}
-		}
-	}
 	return false
 }
 
-// extractDelta 识别四大协议流式事件的文本/工具参数 delta 字段，返回通道键、当前文本、是否嵌套 JSON 字符串与回写函数
-func extractDelta(obj map[string]any) (key, text string, nestedJSON bool, setter func(map[string]any, string), ok bool) {
-	// 1. Anthropic Messages SSE: content_block_delta
-	if t, _ := obj["type"].(string); t == "content_block_delta" {
-		delta, dok := obj["delta"].(map[string]any)
-		if !dok {
-			return "", "", false, nil, false
-		}
-		dt, _ := delta["type"].(string)
-		idxKey := jsonNumKey(obj["index"])
-		switch dt {
-		case "text_delta":
-			if s, sok := delta["text"].(string); sok {
-				return "an:text:" + idxKey, s, false, func(m map[string]any, v string) {
-					if d, ok := m["delta"].(map[string]any); ok {
-						d["text"] = v
-					}
-				}, true
-			}
-		case "input_json_delta":
-			if s, sok := delta["partial_json"].(string); sok {
-				return "an:json:" + idxKey, s, true, func(m map[string]any, v string) {
-					if d, ok := m["delta"].(map[string]any); ok {
-						d["partial_json"] = v
-					}
-				}, true
-			}
-		}
-		return "", "", false, nil, false
+func deltaIndex(obj map[string]any, fallback int) string {
+	if idx, ok := obj["index"].(json.Number); ok {
+		return idx.String()
 	}
-
-	// 2. OpenAI Responses SSE: response.output_text.delta / response.function_call_arguments.delta
-	if t, _ := obj["type"].(string); t == "response.output_text.delta" || t == "response.function_call_arguments.delta" {
-		if s, sok := obj["delta"].(string); sok {
-			chKey := "resp:" + t + ":" + jsonNumKey(obj["output_index"]) + ":" + jsonNumKey(obj["content_index"])
-			return chKey, s, t == "response.function_call_arguments.delta", func(m map[string]any, v string) {
-				m["delta"] = v
-			}, true
-		}
-		return "", "", false, nil, false
-	}
-
-	// 3. OpenAI Chat Completions SSE: choices[0].delta.content / tool_calls[0].function.arguments
-	if choices, cok := obj["choices"].([]any); cok && len(choices) > 0 {
-		ch, ok0 := choices[0].(map[string]any)
-		if !ok0 {
-			return "", "", false, nil, false
-		}
-		delta, dok := ch["delta"].(map[string]any)
-		if !dok {
-			return "", "", false, nil, false
-		}
-		if s, sok := delta["content"].(string); sok {
-			return "oi:content", s, false, func(m map[string]any, v string) {
-				if cs, ok := m["choices"].([]any); ok && len(cs) > 0 {
-					if c0, ok := cs[0].(map[string]any); ok {
-						if d, ok := c0["delta"].(map[string]any); ok {
-							d["content"] = v
-						}
-					}
-				}
-			}, true
-		}
-		if tcs, tok := delta["tool_calls"].([]any); tok && len(tcs) == 1 {
-			if tc, ok1 := tcs[0].(map[string]any); ok1 {
-				if fn, fok := tc["function"].(map[string]any); fok {
-					if args, aok := fn["arguments"].(string); aok {
-						idxKey := jsonNumKey(tc["index"])
-						return "oi:tc:" + idxKey, args, true, func(m map[string]any, v string) {
-							if cs, ok := m["choices"].([]any); ok && len(cs) > 0 {
-								if c0, ok := cs[0].(map[string]any); ok {
-									if d, ok := c0["delta"].(map[string]any); ok {
-										if list, ok := d["tool_calls"].([]any); ok && len(list) > 0 {
-											if t0, ok := list[0].(map[string]any); ok {
-												if f0, ok := t0["function"].(map[string]any); ok {
-													f0["arguments"] = v
-												}
-											}
-										}
-									}
-								}
-							}
-						}, true
-					}
-				}
-			}
-		}
-		return "", "", false, nil, false
-	}
-
-	// 4. Gemini SSE: candidates[0].content.parts[0].text
-	if cands, gok := obj["candidates"].([]any); gok && len(cands) > 0 {
-		if c0, ok0 := cands[0].(map[string]any); ok0 {
-			if content, ok1 := c0["content"].(map[string]any); ok1 {
-				if parts, ok2 := content["parts"].([]any); ok2 && len(parts) == 1 {
-					if p0, ok3 := parts[0].(map[string]any); ok3 {
-						if s, sok := p0["text"].(string); sok {
-							return "gem:text", s, false, func(m map[string]any, v string) {
-								if cs, ok := m["candidates"].([]any); ok && len(cs) > 0 {
-									if cand, ok := cs[0].(map[string]any); ok {
-										if ct, ok := cand["content"].(map[string]any); ok {
-											if ps, ok := ct["parts"].([]any); ok && len(ps) > 0 {
-												if part, ok := ps[0].(map[string]any); ok {
-													part["text"] = v
-												}
-											}
-										}
-									}
-								}
-							}, true
-						}
-					}
-				}
-			}
-		}
-	}
-
-	return "", "", false, nil, false
+	return strconv.Itoa(fallback)
 }
 
-func jsonNumKey(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+// 每个候选和工具调用独立缓冲。同一帧只编码一次，保留其他候选和用量字段。
+func (r *StreamRestorer) restoreDeltas(obj map[string]any, prefix, suffix []byte) ([][]byte, bool) {
+	var out [][]byte
+	handled := false
+	field := func(final bool, key string, target map[string]any, name string, tail func(string) map[string]any) {
+		text, ok := target[name].(string)
+		if !ok {
+			return
+		}
+		handled = true
+		if pd := r.streams[key]; pd != nil {
+			text = pd.buf + text
+			delete(r.streams, key)
+		}
+		if name == "arguments" || name == "partial_json" || obj["type"] == "response.function_call_arguments.delta" {
+			text = r.session.RestoreTextInJSONString(text)
+		} else {
+			text = r.session.RestoreText(text)
+		}
+		n := len(text)
+		if !final {
+			n = trailingPlaceholderPrefix(text)
+		}
+		target[name] = text[:n]
+		if n < len(text) {
+			rest := text[n:]
+			r.streams[key] = &pendingDelta{buf: rest, line: reencodeSSE(tail(rest), prefix, suffix)}
+		}
+	}
+	switch obj["type"] {
+	case "content_block_delta":
+		delta, _ := obj["delta"].(map[string]any)
+		name := "text"
+		if delta["type"] == "input_json_delta" {
+			name = "partial_json"
+		} else if delta["type"] != "text_delta" {
+			return nil, false
+		}
+		field(false, "an:"+deltaIndex(obj, 0)+":"+name, delta, name, func(t string) map[string]any {
+			m := maps.Clone(obj)
+			d := maps.Clone(delta)
+			d[name] = t
+			m["delta"] = d
+			return m
+		})
+	case "response.output_text.delta", "response.function_call_arguments.delta":
+		key := fmt.Sprint(obj["type"], ":", obj["output_index"], ":", obj["content_index"])
+		field(false, key, obj, "delta", func(t string) map[string]any {
+			m := maps.Clone(obj)
+			m["delta"] = t
+			return m
+		})
+	}
+	choices, _ := obj["choices"].([]any)
+	for i, item := range choices {
+		ch, _ := item.(map[string]any)
+		key := "oi:" + deltaIndex(ch, i) + ":"
+		reason, _ := ch["finish_reason"].(string)
+		delta, _ := ch["delta"].(map[string]any)
+		tail := func(d map[string]any) map[string]any {
+			m := maps.Clone(obj)
+			delete(m, "usage")
+			m["choices"] = []any{map[string]any{"index": indexValue(ch, i), "delta": d}}
+			return m
+		}
+		field(reason != "", key+"content", delta, "content", func(t string) map[string]any { return tail(map[string]any{"content": t}) })
+		calls, _ := delta["tool_calls"].([]any)
+		for j, call := range calls {
+			tc, _ := call.(map[string]any)
+			fn, _ := tc["function"].(map[string]any)
+			field(reason != "", key+"tc:"+deltaIndex(tc, j), fn, "arguments", func(t string) map[string]any {
+				arg := map[string]any{"index": indexValue(tc, j), "function": map[string]any{"arguments": t}}
+				return tail(map[string]any{"tool_calls": []any{arg}})
+			})
+		}
+		if reason != "" {
+			out = append(out, r.flushPrefix(key)...)
+		}
+	}
+	candidates, _ := obj["candidates"].([]any)
+	for i, item := range candidates {
+		c, _ := item.(map[string]any)
+		key := "gem:" + deltaIndex(c, i) + ":"
+		reason, _ := c["finishReason"].(string)
+		content, _ := c["content"].(map[string]any)
+		parts, _ := content["parts"].([]any)
+		for j, item := range parts {
+			part, _ := item.(map[string]any)
+			field(reason != "", key+strconv.Itoa(j), part, "text", func(t string) map[string]any {
+				m := maps.Clone(obj)
+				delete(m, "usageMetadata")
+				partCopy := maps.Clone(part)
+				partCopy["text"] = t
+				body := maps.Clone(content)
+				body["parts"] = []any{partCopy}
+				m["candidates"] = []any{map[string]any{"index": indexValue(c, i), "content": body}}
+				return m
+			})
+		}
+		if reason != "" {
+			out = append(out, r.flushPrefix(key)...)
+		}
+	}
+	if !handled && len(out) == 0 {
+		return nil, false
+	}
+	return append(out, reencodeSSE(obj, prefix, suffix)), true
+}
+
+func indexValue(obj map[string]any, fallback int) json.Number {
+	return json.Number(deltaIndex(obj, fallback))
 }
 
 func reencodeSSE(obj map[string]any, prefix, suffix []byte) []byte {

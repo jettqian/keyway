@@ -10,9 +10,7 @@ import (
 var baseWhitelistHeaders = map[string]bool{
 	"content-type":      true,
 	"accept":            true,
-	"accept-language":   true,
 	"openai-beta":       true,
-	"originator":        true,
 	"anthropic-version": true,
 	"anthropic-beta":    true,
 }
