@@ -8,29 +8,6 @@ import (
 	"strings"
 )
 
-// topLevelMetadataKeys 顶层用户/会话/设备指纹字段（OpenAI / Responses / Anthropic）
-var topLevelMetadataKeys = []string{
-	"user",
-	"safety_identifier",
-	"prompt_cache_key",
-	"client_id",
-	"session_id",
-	"device_id",
-}
-
-// metadataSubKeys Anthropic/通用 metadata 对象内的用户/账号/会话标识键
-var metadataSubKeys = []string{
-	"user_id",
-	"account_id",
-	"session_id",
-	"device_id",
-	"client_id",
-	"machine_id",
-	"installation_id",
-	"hostname",
-	"username",
-}
-
 // systemEnvLinePatterns Claude Code / Codex / Cursor 等客户端注入的系统环境指纹行。
 // 注意区分：
 //   - workingDirLineRe：工作目录行（当同时开启 L3 Paths 脱敏时保留结构、交由 L3 把 /home/xxx 换为可逆占位符，
@@ -40,48 +17,6 @@ var (
 	workingDirLineRe    = regexp.MustCompile(`(?i)^(\s*[-*•]?\s*(?:primary\s+|current\s+)?(?:working\s+directory|workspace\s+(?:root|dir|path)|cwd)\s*[:=]\s*)(.+)$`)
 	systemEnvDropLineRe = regexp.MustCompile(`(?i)^\s*[-*•]?\s*(?:platform|os\s+version|operating\s+system|host(?:name)?|machine(?:\s+name)?|username|current\s+user|shell|default\s+shell|home\s+directory|local\s+ip|architecture|cpu\s+arch)\s*[:=]\s*.+$`)
 )
-
-// applyEnhancedBody 执行 L2 增强保护（就地修改 JSON 对象）：
-//   1. 清理 metadata.user_id、user、safety_identifier 等非必要客户端标识；
-//   2. 清洗 system / instructions / systemInstruction / system role message 中的环境信息；
-//   3. 剥离 base64 JPEG/PNG 图片附件中的 EXIF/XMP/IPTC/tEXt/iTXt/zTXt 元数据块（像素零损）
-func applyEnhancedBody(root map[string]any, enh EnhancedPolicy, preserveWorkdirForL3 bool) (metaStripped []string, sysEnvStripped int, imgMetaStripped int) {
-	if !enh.Enabled {
-		return nil, 0, 0
-	}
-	if enh.StripMetadata {
-		metaStripped = stripBodyMetadata(root)
-	}
-	if enh.StripSystemEnv {
-		sysEnvStripped = stripSystemEnvironment(root, preserveWorkdirForL3)
-	}
-	if enh.StripImageMeta {
-		imgMetaStripped = stripImagesMetadata(root)
-	}
-	return metaStripped, sysEnvStripped, imgMetaStripped
-}
-
-func stripBodyMetadata(root map[string]any) []string {
-	var removed []string
-	for _, k := range topLevelMetadataKeys {
-		if _, ok := root[k]; ok {
-			delete(root, k)
-			removed = append(removed, k)
-		}
-	}
-	if meta, ok := root["metadata"].(map[string]any); ok {
-		for _, k := range metadataSubKeys {
-			if _, exists := meta[k]; exists {
-				delete(meta, k)
-				removed = append(removed, "metadata."+k)
-			}
-		}
-		if len(meta) == 0 {
-			delete(root, "metadata")
-		}
-	}
-	return removed
-}
 
 func stripSystemEnvironment(root map[string]any, preserveWorkdirForL3 bool) int {
 	count := 0

@@ -1,6 +1,14 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.85（对应 PRD v1.5.89）。路由前过滤一次请求头并记录过滤数量。重试克隆过滤后的头，
+- 版本：v1.86（对应 PRD v1.5.90）。`internal/privacy/metadata.go` 在 L2 开启且
+  `stripMetadata=true` 时处理顶层及直属 `metadata`。删除 `hostname/username/machine_id/installation_id`。
+  对 `user/user_id/account_id/client_id/device_id/session_id/safety_identifier/prompt_cache_key`
+  的非空字符串使用以实例主密钥计算的 HMAC-SHA256，按账号和字段名隔离，取前 128 位编码为十六进制。
+  空值和非字符串标识删除。别名不进入 L3 还原表。更换主密钥会改变别名。同一账号的重复请求仍可按别名关联。
+  `enhanced.preservePromptCacheKey` 默认关闭，仅作用于顶层缓存键。L2 不改动工具参数或
+  `previous_response_id`。预览及审计分别用 `metadataStripped` 和 `metadataPseudonymized`
+  返回字段路径，统计和响应头的元数据数量取两者之和。
+  前版 v1.85（对应 PRD v1.5.89）。路由前过滤一次请求头并记录过滤数量。重试克隆过滤后的头，
   默认不传客户端的 `Accept-Language` 与 `Originator`。ChatGPT 后端所需的默认协议头仍由适配器生成。
   动态 JSON 字段用 `UseNumber` 保持精度。SSE 缓冲按候选、工具或文本片段索引隔离，结束时独立刷出。
   前版 v1.84（与 PRD v1.5.88 对应，**独立三层隐私保护模块 `internal/privacy`**——

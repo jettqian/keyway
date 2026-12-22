@@ -108,8 +108,8 @@ func TestL2MetadataSystemEnvAndImageExif(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Modified || len(res.MetadataStripped) < 3 || res.SystemEnvStripped < 4 || res.ImageMetaStripped != 2 {
-		t.Fatalf("L2 清洗计数不符: meta=%v sysEnv=%d img=%d", res.MetadataStripped, res.SystemEnvStripped, res.ImageMetaStripped)
+	if !res.Modified || len(res.MetadataPseudonymized) != 3 || res.SystemEnvStripped < 4 || res.ImageMetaStripped != 2 {
+		t.Fatalf("L2 清洗计数不符: meta=%v sysEnv=%d img=%d", res.MetadataChanges, res.SystemEnvStripped, res.ImageMetaStripped)
 	}
 	bodyStr := string(res.Body)
 	for _, leak := range []string{"user_aaa_account_bbb", "alice-id", "macbook-serial-999", "Platform: linux", "Ubuntu 24.04", "/bin/zsh", "/home/alice/project"} {

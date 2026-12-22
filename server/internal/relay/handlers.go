@@ -1253,9 +1253,9 @@ func (s *Server) applyPrivacyRequest(c *gin.Context, inbound, model string, rawB
 		respondProtocolError(c, inbound, http.StatusBadRequest, res.BlockReason)
 		return nil, nil, nil, false
 	}
-	if res.TotalMatches > 0 || len(res.MetadataStripped) > 0 || res.SystemEnvStripped > 0 || res.ImageMetaStripped > 0 {
+	if res.TotalMatches > 0 || res.MetadataCount() > 0 || res.SystemEnvStripped > 0 || res.ImageMetaStripped > 0 {
 		c.Header("X-Keyway-Privacy", fmt.Sprintf("action=%s;matches=%d;meta=%d;sysenv=%d;img=%d",
-			res.Action, res.TotalMatches, len(res.MetadataStripped), res.SystemEnvStripped, res.ImageMetaStripped))
+			res.Action, res.TotalMatches, res.MetadataCount(), res.SystemEnvStripped, res.ImageMetaStripped))
 	}
 	return res.Body, res.Session, forward, true
 }

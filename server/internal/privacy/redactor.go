@@ -203,12 +203,12 @@ func (e *Engine) ClearVault(userID int64) {
 
 // ProcessResult 请求体经 L2+L3 处理后的完整结果
 type ProcessResult struct {
-	Body              []byte
-	Modified          bool
-	Blocked           bool
-	BlockReason       string
-	Action            string
-	MetadataStripped  []string
+	Body        []byte
+	Modified    bool
+	Blocked     bool
+	BlockReason string
+	Action      string
+	MetadataChanges
 	SystemEnvStripped int
 	ImageMetaStripped int
 	Matches           []MatchSummary
@@ -264,7 +264,7 @@ func (e *Engine) ProcessRequestBody(userID int64, protocol, model string, rawBod
 		Model:             model,
 		Action:            res.Action,
 		HeadersStripped:   headersStripped,
-		MetadataStripped:  res.MetadataStripped,
+		MetadataChanges:   res.MetadataChanges,
 		SystemEnvStripped: res.SystemEnvStripped,
 		ImageMetaStripped: res.ImageMetaStripped,
 		TotalMatches:      res.TotalMatches,
@@ -298,7 +298,7 @@ func (e *Engine) TestPreview(userID int64, p Policy, rawText string, isJSON bool
 			Blocked:           res.Blocked,
 			BlockReason:       res.BlockReason,
 			Action:            res.Action,
-			MetadataStripped:  res.MetadataStripped,
+			MetadataChanges:   res.MetadataChanges,
 			SystemEnvStripped: res.SystemEnvStripped,
 			ImageMetaStripped: res.ImageMetaStripped,
 			Matches:           res.Matches,
@@ -335,12 +335,12 @@ func (e *Engine) TestPreview(userID int64, p Policy, rawText string, isJSON bool
 
 // PreviewResult 「试一试」返回结构
 type PreviewResult struct {
-	Output            string         `json:"output"`
-	Restored          string         `json:"restored"`
-	Blocked           bool           `json:"blocked"`
-	BlockReason       string         `json:"blockReason,omitempty"`
-	Action            string         `json:"action"`
-	MetadataStripped  []string       `json:"metadataStripped,omitempty"`
+	Output      string `json:"output"`
+	Restored    string `json:"restored"`
+	Blocked     bool   `json:"blocked"`
+	BlockReason string `json:"blockReason,omitempty"`
+	Action      string `json:"action"`
+	MetadataChanges
 	SystemEnvStripped int            `json:"systemEnvStripped"`
 	ImageMetaStripped int            `json:"imageMetaStripped"`
 	Matches           []MatchSummary `json:"matches,omitempty"`
@@ -365,15 +365,18 @@ func (e *Engine) processBodyWithCompiled(userID int64, cp *compiledPolicy, rawBo
 	}
 
 	// L2 增强保护
-	preserveWorkdir := contentOn && cp.policy.Content.Paths && cp.policy.Content.Action == ActionRedact
-	if enhOn {
-		meta, sysEnv, img := applyEnhancedBody(root, cp.policy.Enhanced, preserveWorkdir)
-		res.MetadataStripped = meta
-		res.SystemEnvStripped = sysEnv
-		res.ImageMetaStripped = img
-		if len(meta) > 0 || sysEnv > 0 || img > 0 {
-			res.Modified = true
+	if enh := cp.policy.Enhanced; enhOn {
+		if enh.StripMetadata {
+			res.MetadataChanges = e.cleanMetadata(userID, root, enh.PreservePromptCacheKey)
 		}
+		if enh.StripSystemEnv {
+			preserveWorkdir := contentOn && cp.policy.Content.Paths && cp.policy.Content.Action == ActionRedact
+			res.SystemEnvStripped = stripSystemEnvironment(root, preserveWorkdir)
+		}
+		if enh.StripImageMeta {
+			res.ImageMetaStripped = stripImagesMetadata(root)
+		}
+		res.Modified = res.MetadataCount() > 0 || res.SystemEnvStripped > 0 || res.ImageMetaStripped > 0
 	}
 
 	// L3 内容保护

@@ -18,13 +18,13 @@ type MatchSummary struct {
 
 // PrivacyEvent 隐私保护观测事件（内存环形缓冲，不写盘、不含敏感明文）
 type PrivacyEvent struct {
-	ID                int64          `json:"id"`
-	CreatedAt         int64          `json:"createdAt"`
-	Protocol          string         `json:"protocol"`
-	Model             string         `json:"model"`
-	Action            string         `json:"action"` // redact | warn | block | clean
-	HeadersStripped   int            `json:"headersStripped"`
-	MetadataStripped  []string       `json:"metadataStripped,omitempty"`
+	ID              int64  `json:"id"`
+	CreatedAt       int64  `json:"createdAt"`
+	Protocol        string `json:"protocol"`
+	Model           string `json:"model"`
+	Action          string `json:"action"` // redact | warn | block | clean
+	HeadersStripped int    `json:"headersStripped"`
+	MetadataChanges
 	SystemEnvStripped int            `json:"systemEnvStripped"`
 	ImageMetaStripped int            `json:"imageMetaStripped"`
 	TotalMatches      int            `json:"totalMatches"`
@@ -70,7 +70,7 @@ func (e *Engine) getAudit(userID int64) *userAudit {
 
 // RecordEvent 记录一次隐私保护事件（仅有实质清洗或脱敏命中时才入队，零敏感明文）
 func (e *Engine) RecordEvent(userID int64, ev PrivacyEvent) {
-	if ev.HeadersStripped == 0 && ev.TotalMatches == 0 && len(ev.MetadataStripped) == 0 && ev.SystemEnvStripped == 0 && ev.ImageMetaStripped == 0 {
+	if ev.HeadersStripped == 0 && ev.TotalMatches == 0 && ev.MetadataCount() == 0 && ev.SystemEnvStripped == 0 && ev.ImageMetaStripped == 0 {
 		return
 	}
 	a := e.getAudit(userID)
@@ -92,8 +92,8 @@ func (e *Engine) RecordEvent(userID int64, ev PrivacyEvent) {
 	if ev.HeadersStripped > 0 {
 		a.byCategory["HEADER"] += int64(ev.HeadersStripped)
 	}
-	if len(ev.MetadataStripped) > 0 {
-		a.byCategory["METADATA"] += int64(len(ev.MetadataStripped))
+	if ev.MetadataCount() > 0 {
+		a.byCategory["METADATA"] += int64(ev.MetadataCount())
 	}
 	if ev.SystemEnvStripped > 0 {
 		a.byCategory["SYSTEM_ENV"] += int64(ev.SystemEnvStripped)

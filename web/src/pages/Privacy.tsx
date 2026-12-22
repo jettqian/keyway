@@ -36,6 +36,7 @@ import {
   clearPrivacyVault,
 } from '../api'
 import type {
+  MetadataChanges,
   PrivacyPolicy,
   PrivacyAuditSnapshot,
   PrivacyEvent,
@@ -54,6 +55,7 @@ const DEFAULT_POLICY: PrivacyPolicy = {
   enhanced: {
     enabled: false,
     stripMetadata: true,
+    preservePromptCacheKey: false,
     stripSystemEnv: true,
     stripImageMeta: true,
   },
@@ -106,6 +108,7 @@ const SAMPLE_CODEX_JSON = JSON.stringify(
     model: 'gpt-5-codex',
     user: 'codex-user-alice-001',
     safety_identifier: 'device-macbook-pro-42',
+    prompt_cache_key: 'project-alice',
     instructions: 'Working directory: /Users/alice/company-project\nPlatform: darwin\nUsername: alice',
     input: [
       {
@@ -145,6 +148,24 @@ function splitList(raw: string): string[] {
 
 function joinList(list?: string[]): string {
   return (list || []).join('\n')
+}
+
+function hasMetadataChanges(changes: MetadataChanges) {
+  return !!(changes.metadataStripped?.length || changes.metadataPseudonymized?.length)
+}
+
+function MetadataTags({ changes }: { changes: MetadataChanges }) {
+  const { t } = useI18n()
+  return (
+    <>
+      {changes.metadataStripped?.map((key) => (
+        <Tag color="cyan" key={key}>{t('privacy.metaRemoved')} {key}</Tag>
+      ))}
+      {changes.metadataPseudonymized?.map((key) => (
+        <Tag color="blue" key={key}>{t('privacy.metaAliased')} {key}</Tag>
+      ))}
+    </>
+  )
 }
 
 const PrivacyPage: React.FC = () => {
@@ -450,6 +471,18 @@ const PrivacyPage: React.FC = () => {
                       <div style={{ marginLeft: 24, fontSize: 12 }} className="text-tertiary">
                         {t('privacy.l2StripMetaHint')}
                       </div>
+                      <div style={{ marginLeft: 24, marginTop: 8 }}>
+                        <Checkbox
+                          disabled={!policy.enhanced.enabled || !policy.enhanced.stripMetadata}
+                          checked={policy.enhanced.preservePromptCacheKey}
+                          onChange={(e) => updateEnhanced({ preservePromptCacheKey: e.target.checked })}
+                        >
+                          {t('privacy.preserveCacheKey')}
+                        </Checkbox>
+                        <div style={{ marginLeft: 24, fontSize: 12 }} className="text-tertiary">
+                          {t('privacy.preserveCacheKeyHint')}
+                        </div>
+                      </div>
                     </div>
                     <div>
                       <Checkbox
@@ -747,9 +780,7 @@ const PrivacyPage: React.FC = () => {
                       {t('privacy.tryMatches')}
                     </Typography.Text>
                     <Space wrap style={{ marginBottom: 12 }}>
-                      {(tryRes.metadataStripped || []).map((k) => (
-                        <Tag key={`m-${k}`} color="cyan">METADATA: {k}</Tag>
-                      ))}
+                      <MetadataTags changes={tryRes} />
                       {tryRes.systemEnvStripped > 0 && (
                         <Tag color="cyan">SYSTEM_ENV × {tryRes.systemEnvStripped}</Tag>
                       )}
@@ -762,7 +793,7 @@ const PrivacyPage: React.FC = () => {
                         </Tag>
                       ))}
                       {tryRes.totalMatches === 0 &&
-                        (tryRes.metadataStripped || []).length === 0 &&
+                        !hasMetadataChanges(tryRes) &&
                         tryRes.systemEnvStripped === 0 &&
                         tryRes.imageMetaStripped === 0 && (
                           <Typography.Text type="secondary">{t('privacy.tryNoMatch')}</Typography.Text>
@@ -898,12 +929,10 @@ const PrivacyPage: React.FC = () => {
                         width: 220,
                         render: (_, ev) => (
                           <Space size={4} wrap>
-                            {(ev.metadataStripped || []).map((k) => (
-                              <Tag key={k} color="cyan">{k}</Tag>
-                            ))}
+                            <MetadataTags changes={ev} />
                             {ev.systemEnvStripped > 0 && <Tag color="cyan">env×{ev.systemEnvStripped}</Tag>}
                             {ev.imageMetaStripped > 0 && <Tag color="cyan">img×{ev.imageMetaStripped}</Tag>}
-                            {(ev.metadataStripped || []).length === 0 && ev.systemEnvStripped === 0 && ev.imageMetaStripped === 0 && (
+                            {!hasMetadataChanges(ev) && ev.systemEnvStripped === 0 && ev.imageMetaStripped === 0 && (
                               <span className="text-tertiary">—</span>
                             )}
                           </Space>

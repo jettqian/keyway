@@ -391,6 +391,7 @@ export interface PrivacyPolicy {
   enhanced: {
     enabled: boolean
     stripMetadata: boolean
+    preservePromptCacheKey: boolean
     stripSystemEnv: boolean
     stripImageMeta: boolean
   }
@@ -421,14 +422,18 @@ export interface PrivacyMatchSummary {
   count: number
 }
 
-export interface PrivacyEvent {
+export interface MetadataChanges {
+  metadataStripped?: string[]
+  metadataPseudonymized?: string[]
+}
+
+export interface PrivacyEvent extends MetadataChanges {
   id: number
   createdAt: number
   protocol: string
   model: string
   action: string
   headersStripped: number
-  metadataStripped?: string[]
   systemEnvStripped: number
   imageMetaStripped: number
   totalMatches: number
@@ -444,13 +449,12 @@ export interface PrivacyAuditSnapshot {
   vaultSize: number
 }
 
-export interface PrivacyPreviewResult {
+export interface PrivacyPreviewResult extends MetadataChanges {
   output: string
   restored: string
   blocked: boolean
   blockReason?: string
   action: string
-  metadataStripped?: string[]
   systemEnvStripped: number
   imageMetaStripped: number
   matches?: PrivacyMatchSummary[]

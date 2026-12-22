@@ -41,10 +41,11 @@ type BasicPolicy struct {
 
 // EnhancedPolicy L2 增强保护：Body 元数据、System 环境信息、图片 EXIF/文本元数据剥离
 type EnhancedPolicy struct {
-	Enabled        bool `json:"enabled"`
-	StripMetadata  bool `json:"stripMetadata"`
-	StripSystemEnv bool `json:"stripSystemEnv"`
-	StripImageMeta bool `json:"stripImageMeta"`
+	Enabled                bool `json:"enabled"`
+	StripMetadata          bool `json:"stripMetadata"`
+	PreservePromptCacheKey bool `json:"preservePromptCacheKey"`
+	StripSystemEnv         bool `json:"stripSystemEnv"`
+	StripImageMeta         bool `json:"stripImageMeta"`
 }
 
 // ContentPolicy L3 内容保护：规则脱敏与响应还原
@@ -111,12 +112,12 @@ type compiledRule struct {
 }
 
 type compiledPolicy struct {
-	policy        Policy
-	extraHeaders  map[string]bool
-	neverMaskSet  map[string]bool
-	neverMaskSubs []string
+	policy         Policy
+	extraHeaders   map[string]bool
+	neverMaskSet   map[string]bool
+	neverMaskSubs  []string
 	customDomainRe *regexp.Regexp
-	customRules   []compiledRule
+	customRules    []compiledRule
 }
 
 // ValidateAndNormalize 规范化并校验策略配置（含自定义正则编译校验）
