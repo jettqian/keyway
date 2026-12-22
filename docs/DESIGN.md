@@ -1,6 +1,9 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.86（对应 PRD v1.5.90）。`internal/privacy/metadata.go` 在 L2 开启且
+- 版本：v1.87（对应 PRD v1.5.91）。后端 `DefaultPolicy` 和控制台 `DEFAULT_POLICY` 同步启用
+  L2 的 `stripMetadata` 以及 L3 的 `redact` 与 `restoreResponse`。环境和图片清洗只按用户选择启用。
+  读取持久化策略时保留显式开关，不批量改写数据库。
+  前版 v1.86（对应 PRD v1.5.90）。`internal/privacy/metadata.go` 在 L2 开启且
   `stripMetadata=true` 时处理顶层及直属 `metadata`。删除 `hostname/username/machine_id/installation_id`。
   对 `user/user_id/account_id/client_id/device_id/session_id/safety_identifier/prompt_cache_key`
   的非空字符串使用以实例主密钥计算的 HMAC-SHA256，按账号和字段名隔离，取前 128 位编码为十六进制。

@@ -53,14 +53,14 @@ const DEFAULT_POLICY: PrivacyPolicy = {
     extraAllowedHeaders: [],
   },
   enhanced: {
-    enabled: false,
+    enabled: true,
     stripMetadata: true,
     preservePromptCacheKey: false,
-    stripSystemEnv: true,
-    stripImageMeta: true,
+    stripSystemEnv: false,
+    stripImageMeta: false,
   },
   content: {
-    enabled: false,
+    enabled: true,
     action: 'redact',
     restoreResponse: true,
     secrets: true,

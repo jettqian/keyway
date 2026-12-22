@@ -76,7 +76,7 @@ type CustomRule struct {
 
 // DefaultPolicy 返回开箱即用的默认策略：
 //   - L1 基础保护默认开启（请求头白名单 + 剥离 IP / User-Agent / CF / 设备标识）；
-//   - L2 增强保护与 L3 内容保护默认关闭（子开关预勾常用项，用户一键开启即可生效）
+//   - L2 默认清洗元数据，L3 默认脱敏并在响应中还原。
 func DefaultPolicy() Policy {
 	return Policy{
 		Basic: BasicPolicy{
@@ -85,13 +85,13 @@ func DefaultPolicy() Policy {
 			StripUserAgent:  true,
 		},
 		Enhanced: EnhancedPolicy{
-			Enabled:        false,
+			Enabled:        true,
 			StripMetadata:  true,
-			StripSystemEnv: true,
-			StripImageMeta: true,
+			StripSystemEnv: false,
+			StripImageMeta: false,
 		},
 		Content: ContentPolicy{
-			Enabled:         false,
+			Enabled:         true,
 			Action:          ActionRedact,
 			RestoreResponse: true,
 			Secrets:         true,

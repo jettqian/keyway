@@ -90,3 +90,31 @@ func TestIndependentFinish(t *testing.T) {
 		t.Fatalf("候选还原异常: %s", lines)
 	}
 }
+
+func TestDefaultPrivacyAndOptOut(t *testing.T) {
+	e := NewEngine(nil, "test")
+	raw := []byte(`{"metadata":{"user_id":"member-001"},"prompt_cache_key":"project-a","input":"read /home/alice/code"}`)
+	res, err := e.ProcessRequestBody(1, "openai", "test", raw, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.MetadataPseudonymized) != 2 || bytes.Contains(res.Body, []byte("member-001")) || bytes.Contains(res.Body, []byte("project-a")) {
+		t.Errorf("默认策略应替换用户标识和缓存键: %s", res.Body)
+	}
+	if res.Blocked || res.Action != ActionRedact || bytes.Contains(res.Body, []byte("/home/alice")) || !bytes.Contains(res.Body, []byte("{{HOME_PATH_")) {
+		t.Errorf("默认策略应脱敏并允许转发: %s", res.Body)
+	}
+	if res.Session == nil || !bytes.Contains(res.Session.RestoreBody(res.Body, "application/json"), []byte("/home/alice/code")) {
+		t.Error("默认策略未还原响应")
+	}
+	p := e.GetPolicy(1)
+	p.Enhanced.Enabled = false
+	p.Content.Enabled = false
+	if _, err := e.SavePolicy(1, p); err != nil {
+		t.Fatal(err)
+	}
+	unchanged, err := e.ProcessRequestBody(1, "openai", "test", raw, 0)
+	if err != nil || !bytes.Equal(unchanged.Body, raw) {
+		t.Fatalf("用户关闭保护后不应改写: %v", err)
+	}
+}

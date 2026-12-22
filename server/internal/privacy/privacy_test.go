@@ -74,6 +74,7 @@ func TestL2MetadataSystemEnvAndImageExif(t *testing.T) {
 	p.Enhanced.StripMetadata = true
 	p.Enhanced.StripSystemEnv = true
 	p.Enhanced.StripImageMeta = true
+	p.Content.Enabled = false // 单独验证 L2，开启 L3 时工作目录由路径规则处理。
 	if _, err := eng.SavePolicy(1, p); err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +145,7 @@ func TestL3RedactionStabilityThinkingProtectionAndRestore(t *testing.T) {
 	eng := NewEngine(nil, "test-secret-key-32-bytes-minimum")
 	p := DefaultPolicy()
 	p.Enhanced.Enabled = true
+	p.Enhanced.StripSystemEnv = true
 	p.Content.Enabled = true
 	p.Content.Action = ActionRedact
 	p.Content.RestoreResponse = true
