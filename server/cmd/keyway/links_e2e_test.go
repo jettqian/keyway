@@ -65,14 +65,11 @@ func TestE2E链路状态(t *testing.T) {
 	}
 
 	// linku 视角：只有自己的渠道（看不到管理员的 m-admin），熔断状态叠加。
-	// 日志异步批写（1s 节拍），轮询等待落库
-	var links []map[string]any
-	for i := 0; i < 40; i++ {
-		if links = c.linksViaAPI(t, "/api/stats/links"); len(links) == 2 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	// 熔断行在日志落库前已可见，等待三次真实尝试写入。
+	if logs := c.waitLogs(t, "m-broken", 3); len(logs) != 3 {
+		t.Fatalf("应记录三次失败尝试，得到 %d 条", len(logs))
 	}
+	links := c.linksViaAPI(t, "/api/stats/links")
 	if len(links) != 2 {
 		t.Fatalf("linku 应见 2 条链路（不含管理员渠道），实际 %d: %v", len(links), links)
 	}

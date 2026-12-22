@@ -435,14 +435,11 @@ func TestE2EResponses透传(t *testing.T) {
 	}
 
 	// 异步日志：usage 嗅探 Responses 嵌套结构（15 输入 / 9 输出）
-	var last store.Log
-	for i := 0; i < 30; i++ {
-		c.store.DB().Order("id DESC").First(&last)
-		if last.PromptTokens != nil && *last.PromptTokens > 0 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	logs := c.waitLogs(t, "test-stream", 1)
+	if len(logs) != 1 {
+		t.Fatalf("应有一条 Responses 流式日志，得到 %d 条", len(logs))
 	}
+	last := logs[0]
 	if last.PromptTokens == nil || *last.PromptTokens != 15 || last.CompletionTokens == nil || *last.CompletionTokens != 9 {
 		t.Fatalf("Responses usage 嗅探异常: prompt=%v completion=%v", last.PromptTokens, last.CompletionTokens)
 	}
