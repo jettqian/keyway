@@ -21,6 +21,7 @@ import (
 	"keyway/internal/claude"
 	"keyway/internal/convert"
 	"keyway/internal/httpx"
+	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/routing"
 	"keyway/internal/store"
@@ -59,6 +60,13 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 			return
 		}
 		token, user := ctxTokenUser(c)
+		// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏）
+		var privSess *privacy.Session
+		var ok bool
+		body, privSess, ok = s.applyPrivacyRequest(c, "openai", probe.Model, body)
+		if !ok {
+			return
+		}
 		matched, defaults, err := s.Routing.Resolve(user.ID, probe.Model, token.RouteFilter(), deref(token.ModelScope))
 		if err != nil {
 			respondOpenAIError(c, http.StatusInternalServerError, err.Error())
@@ -120,7 +128,7 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 				}
 				s.recordUpstreamOutcome(rc.Channel.ID, probe.Model, resp.StatusCode)
 				recorded[rc.Channel.ID] = true
-				passthroughResponse(c, resp)
+				passthroughResponse(c, resp, privSess)
 				s.submitLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, convert.Usage{}, 0, 0)
 				return
 			}
@@ -158,6 +166,13 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 		return
 	}
 	token, user := ctxTokenUser(c)
+	// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏）
+	var privSess *privacy.Session
+	var ok bool
+	body, privSess, ok = s.applyPrivacyRequest(c, "openai", probe.Model, body)
+	if !ok {
+		return
+	}
 	matched, defaults, err := s.Routing.Resolve(user.ID, probe.Model, token.RouteFilter(), deref(token.ModelScope))
 	if err != nil {
 		respondOpenAIError(c, http.StatusInternalServerError, err.Error())
@@ -275,7 +290,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 			}
 			// 流式：先窥探首帧再提交（FR-SG2，与 chat 管线同策略；oct-yescode 案例）
 			if probe.Stream {
-				u, ttft, total, fate, summary, committed := s.streamResponse(c, a, "openai", resp, reqStart, 0, dialectResponses)
+				u, ttft, total, fate, summary, committed := s.streamResponse(c, a, "openai", resp, reqStart, 0, dialectResponses, privSess)
 				if !committed {
 					lastErr = summary
 					lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
@@ -296,7 +311,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 			s.recordUpstreamOutcome(rc.Channel.ID, probe.Model, resp.StatusCode)
 			recorded[rc.Channel.ID] = true
 			s.Routing.MarkChannelStatus(rc.Channel.ID, resp.StatusCode < 400, "")
-			u, ttft, total := s.bodyResponse(c, a, "openai", resp, reqStart, 0)
+			u, ttft, total := s.bodyResponse(c, a, "openai", resp, reqStart, 0, privSess)
 			s.submitLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, u, ttft, total)
 			return
 		}
@@ -321,11 +336,15 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 	respondOpenAIError(c, http.StatusBadGateway, msg)
 }
 
-// passthroughResponse 原样回写上游响应
-func passthroughResponse(c *gin.Context, resp *http.Response) {
+// passthroughResponse 原样回写上游响应（若开启内容保护则在响应侧换回占位符）
+func passthroughResponse(c *gin.Context, resp *http.Response, privSess *privacy.Session) {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 100<<20))
 	resp.Body.Close()
-	c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	ct := resp.Header.Get("Content-Type")
+	if privSess != nil && privSess.Active() {
+		body = privSess.RestoreBody(body, ct)
+	}
+	c.Data(resp.StatusCode, ct, body)
 }
 
 // isHTMLBlock 上游以密钥级状态码（401/402/403/429）返回 text/html：边缘防护
@@ -429,6 +448,13 @@ func (s *Server) HandleModels(c *gin.Context) {
 
 func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, gemini geminiEndpoint) {
 	token, user := ctxTokenUser(c)
+	// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏；失败按 Fail-Closed 拦截返回 503）
+	var privSess *privacy.Session
+	var ok bool
+	rawBody, privSess, ok = s.applyPrivacyRequest(c, inbound, model, rawBody)
+	if !ok {
+		return
+	}
 
 	matched, defaults, err := s.Routing.Resolve(user.ID, model, token.RouteFilter(), deref(token.ModelScope))
 	if err != nil {
@@ -572,7 +598,7 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 				dialect = dialectGemini
 			}
 			promptEst := estimateRequestTokens(inbound, rawBody)
-			u, ttft, total, fate, summary, committed := s.streamResponse(c, a, inbound, resp, reqStart, promptEst, dialect)
+			u, ttft, total, fate, summary, committed := s.streamResponse(c, a, inbound, resp, reqStart, promptEst, dialect, privSess)
 			if !committed {
 				segErr = summary
 				lastErr = summary
@@ -600,7 +626,7 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 			c.Header("X-Keyway-Dropped", strings.Join(dropped, ","))
 		}
 		promptEst := estimateRequestTokens(inbound, rawBody)
-		u, ttft, total := s.bodyResponse(c, a, inbound, resp, reqStart, promptEst)
+		u, ttft, total := s.bodyResponse(c, a, inbound, resp, reqStart, promptEst, privSess)
 		s.submitLog(c, a, inbound, model, upstreamModel, resp.StatusCode, u, ttft, total)
 		return
 	}
@@ -763,7 +789,11 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 			return nil, err
 		}
 		if a.request != nil {
-			copyForwardHeaders(req.Header, a.request.Header)
+			if s.Privacy != nil && a.rc != nil && a.rc.Channel != nil {
+				s.Privacy.FilterHeaders(a.rc.Channel.UserID, req.Header, a.request.Header)
+			} else {
+				copyForwardHeaders(req.Header, a.request.Header)
+			}
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Del("Authorization")
@@ -909,7 +939,7 @@ func shouldStripForwardHeader(lower string) bool {
 //   - usage 兜底：上游未回传 usage 时按入站请求与累计输出文本本地估算
 //
 // 返回 usage、首字节耗时、总耗时、流结局（fate）与失败摘要、是否已向客户端提交
-func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp *http.Response, reqStart time.Time, promptEst int, dialect streamDialect) (convert.Usage, int64, int64, streamFate, string, bool) {
+func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp *http.Response, reqStart time.Time, promptEst int, dialect streamDialect, privSess *privacy.Session) (convert.Usage, int64, int64, streamFate, string, bool) {
 	channelType := a.protocol
 	if channelType == "" {
 		channelType = inbound
@@ -1015,6 +1045,20 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 			ttft = time.Since(reqStart).Milliseconds()
 		}
 	}
+	// 流式隐私还原器（支持正文与工具调用参数跨 SSE 帧无损还原占位符）
+	restorer := privacy.NewStreamRestorer(privSess)
+	writeRestoredLine := func(line []byte) {
+		if restorer == nil {
+			writeOut(line)
+			return
+		}
+		for _, outLine := range restorer.FeedLine(line) {
+			if len(outLine) > 0 {
+				writeOut(outLine)
+			}
+		}
+	}
+
 	// 行处理：窥探缓冲与后续读取统一喂入（含结局追踪与 usage 嗅探）
 	var eventStarted bool
 	forwardLine := func(line []byte) {
@@ -1030,7 +1074,7 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 			eventStarted = !blank
 		}
 		tracker.feedLine(line)
-		s.writeStreamLine(conv, line, &u, markTTFT, writeOut)
+		s.writeStreamLine(conv, line, &u, markTTFT, writeRestoredLine)
 		tally.feed(line)
 	}
 	processChunk := func(chunk []byte) {
@@ -1062,9 +1106,16 @@ func (s *Server) streamResponse(c *gin.Context, a attempt, inbound string, resp 
 			}
 			if conv != nil {
 				if out, err := conv.Finish(); err == nil && len(out) > 0 {
-					writeOut(out)
+					writeRestoredLine(out)
 				}
 				u = conv.Usage()
+			}
+			if restorer != nil {
+				for _, outLine := range restorer.Flush() {
+					if len(outLine) > 0 {
+						writeOut(outLine)
+					}
+				}
 			}
 			break
 		}
@@ -1117,7 +1168,7 @@ func (s *Server) writeStreamLine(conv interface {
 // bodyResponse 非流式回写：跨协议转换响应体；公共代理统计出站字节。
 // 上游未回传 usage 时按入站请求与响应文本本地估算兜底。
 // 返回 usage、首字节耗时（自请求开始到开始写出）、总耗时
-func (s *Server) bodyResponse(c *gin.Context, a attempt, inbound string, resp *http.Response, reqStart time.Time, promptEst int) (convert.Usage, int64, int64) {
+func (s *Server) bodyResponse(c *gin.Context, a attempt, inbound string, resp *http.Response, reqStart time.Time, promptEst int, privSess *privacy.Session) (convert.Usage, int64, int64) {
 	channelType := a.protocol
 	if channelType == "" {
 		channelType = inbound
@@ -1149,7 +1200,11 @@ func (s *Server) bodyResponse(c *gin.Context, a attempt, inbound string, resp *h
 			u := estimate(convert.NormalizeAnthropicUsage(&an.Usage))
 			oi := convert.AnthropicToOpenAIResponse(&an)
 			oi.Model = modelFromUpstream(body)
-			c.Data(resp.StatusCode, "application/json", mustJSON(oi))
+			out := mustJSON(oi)
+			if privSess != nil && privSess.Active() {
+				out = privSess.RestoreBody(out, "application/json")
+			}
+			c.Data(resp.StatusCode, "application/json", out)
 			return u, ttft, time.Since(reqStart).Milliseconds()
 		}
 	} else if inbound == "anthropic" && channelType == "openai" {
@@ -1157,14 +1212,49 @@ func (s *Server) bodyResponse(c *gin.Context, a attempt, inbound string, resp *h
 		if err := json.Unmarshal(body, &oi); err == nil {
 			u := estimate(convert.NormalizeOpenAIUsage(oi.Usage))
 			an := convert.OpenAIToAnthropicResponse(&oi)
-			c.Data(resp.StatusCode, "application/json", mustJSON(an))
+			out := mustJSON(an)
+			if privSess != nil && privSess.Active() {
+				out = privSess.RestoreBody(out, "application/json")
+			}
+			c.Data(resp.StatusCode, "application/json", out)
 			return u, ttft, time.Since(reqStart).Milliseconds()
 		}
 	}
-	// 同协议或转换失败：原样透传
+	// 同协议或转换失败：原样透传（若启用内容保护则还原占位符）
 	u := estimate(sniffUsage(convert.Usage{}, body))
-	c.Data(resp.StatusCode, resp.Header.Get("Content-Type"), body)
+	ct := resp.Header.Get("Content-Type")
+	if privSess != nil && privSess.Active() {
+		body = privSess.RestoreBody(body, ct)
+	}
+	c.Data(resp.StatusCode, ct, body)
 	return u, ttft, time.Since(reqStart).Milliseconds()
+}
+
+// applyPrivacyRequest 执行 L2 增强保护 + L3 内容保护；
+// 若引擎异常按 Fail-Closed 返回 503；若策略为 block 且命中返回 400；
+// 正常处理后返回脱敏请求体及响应侧还原会话。
+func (s *Server) applyPrivacyRequest(c *gin.Context, inbound, model string, rawBody []byte) ([]byte, *privacy.Session, bool) {
+	if s.Privacy == nil {
+		return rawBody, nil, true
+	}
+	_, user := ctxTokenUser(c)
+	if user == nil {
+		return rawBody, nil, true
+	}
+	res, err := s.Privacy.ProcessRequestBody(user.ID, inbound, model, rawBody, 0)
+	if err != nil {
+		respondProtocolError(c, inbound, http.StatusServiceUnavailable, "隐私保护处理失败，已拦截请求避免明文外泄："+err.Error())
+		return nil, nil, false
+	}
+	if res.Blocked {
+		respondProtocolError(c, inbound, http.StatusBadRequest, res.BlockReason)
+		return nil, nil, false
+	}
+	if res.TotalMatches > 0 || len(res.MetadataStripped) > 0 || res.SystemEnvStripped > 0 || res.ImageMetaStripped > 0 {
+		c.Header("X-Keyway-Privacy", fmt.Sprintf("action=%s;matches=%d;meta=%d;sysenv=%d;img=%d",
+			res.Action, res.TotalMatches, len(res.MetadataStripped), res.SystemEnvStripped, res.ImageMetaStripped))
+	}
+	return res.Body, res.Session, true
 }
 
 // ---------- 辅助 ----------

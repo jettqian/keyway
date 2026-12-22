@@ -20,6 +20,7 @@ import (
 	"keyway/internal/config"
 	"keyway/internal/fxrate"
 	"keyway/internal/pricing"
+	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/proxyman"
 	"keyway/internal/relay"
@@ -53,12 +54,14 @@ func buildApp(cfg config.Config) (*app, error) {
 	// ChatGPT / Claude 账号令牌管理（OAuth 登录/刷新，api/relay/probe 共享同一实例）
 	chatgptMgr := chatgpt.NewManager(st, cfg.Secret)
 	claudeMgr := claude.NewManager(st, cfg.Secret)
+	// 三层隐私保护引擎（L1 头白名单 / L2 元数据与环境清洗 / L3 内容脱敏与流式还原）
+	privacyEngine := privacy.NewEngine(st, cfg.Secret)
 	// 探测器（v1.5.45 起无定时循环）：按需线路预热 + 测试按钮矩阵
 	probeEngine := probe.New(st, cfg.Secret, routingSvc, pm, cfg, breakerEngine, chatgptMgr, claudeMgr)
 	// 汇率定时同步（USD→CNY，auto 模式下每 24h 覆盖，manual 保留固定值）
 	fxEngine := fxrate.New(st, cfg.FxSourceURL)
-	apiSvc := api.New(st, cfg.Secret, authSvc, probeEngine, pm, fxEngine, breakerEngine, cfg.BaseURL, chatgptMgr, claudeMgr)
-	relaySvc := relay.NewServer(st, cfg.Secret, authSvc, routingSvc, logWriter, pm, cfg, breakerEngine, probeEngine, chatgptMgr, claudeMgr)
+	apiSvc := api.New(st, cfg.Secret, authSvc, probeEngine, pm, fxEngine, breakerEngine, cfg.BaseURL, chatgptMgr, claudeMgr, privacyEngine)
+	relaySvc := relay.NewServer(st, cfg.Secret, authSvc, routingSvc, logWriter, pm, cfg, breakerEngine, probeEngine, chatgptMgr, claudeMgr, privacyEngine)
 
 	stopWriter := make(chan struct{})
 	writerDone := make(chan struct{})

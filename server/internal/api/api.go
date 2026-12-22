@@ -13,6 +13,7 @@ import (
 	"keyway/internal/chatgpt"
 	"keyway/internal/claude"
 	"keyway/internal/fxrate"
+	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/proxyman"
 	"keyway/internal/store"
@@ -30,10 +31,11 @@ type Server struct {
 	BaseURL string
 	ChatGPT *chatgpt.Manager // ChatGPT 账号登录与令牌刷新（v1.5.81）
 	Claude  *claude.Manager  // Claude 账号登录与令牌刷新
+	Privacy *privacy.Engine  // 三层隐私保护引擎
 }
 
-func New(st *store.Store, secret string, a *auth.Service, p *probe.Engine, pm *proxyman.Manager, fx *fxrate.Engine, bk *breaker.Engine, baseURL string, cg *chatgpt.Manager, cl *claude.Manager) *Server {
-	return &Server{Store: st, Secret: secret, Auth: a, Probe: p, PM: pm, Fx: fx, Breaker: bk, BaseURL: baseURL, ChatGPT: cg, Claude: cl}
+func New(st *store.Store, secret string, a *auth.Service, p *probe.Engine, pm *proxyman.Manager, fx *fxrate.Engine, bk *breaker.Engine, baseURL string, cg *chatgpt.Manager, cl *claude.Manager, pv *privacy.Engine) *Server {
+	return &Server{Store: st, Secret: secret, Auth: a, Probe: p, PM: pm, Fx: fx, Breaker: bk, BaseURL: baseURL, ChatGPT: cg, Claude: cl, Privacy: pv}
 }
 
 const sessionCookie = "keyway_session"
@@ -209,6 +211,13 @@ func (s *Server) RegisterRoutes(r *gin.RouterGroup) {
 
 	r.GET("/config/export", s.handleConfigExport)
 	r.POST("/config/import", s.handleConfigImport)
+
+	r.GET("/privacy/policy", s.handleGetPrivacyPolicy)
+	r.PUT("/privacy/policy", s.handleUpdatePrivacyPolicy)
+	r.POST("/privacy/test", s.handleTestPrivacy)
+	r.GET("/privacy/events", s.handleGetPrivacyEvents)
+	r.DELETE("/privacy/events", s.handleClearPrivacyEvents)
+	r.POST("/privacy/vault/clear", s.handleClearPrivacyVault)
 
 	admin := r.Group("/admin", s.AdminAuth())
 	{

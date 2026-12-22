@@ -5,6 +5,7 @@ export default {
   'layout.channels': '渠道',
   'layout.models': '模型管理',
   'layout.tokens': '令牌',
+  'layout.privacy': '隐私保护',
   'layout.guide': '接入指南',
   'layout.logs': '日志',
   'layout.stats': '统计',

@@ -29,6 +29,9 @@ import type {
   PublicInfo,
   BreakerInfo,
   ConfigImportResult,
+  PrivacyPolicy,
+  PrivacyAuditSnapshot,
+  PrivacyPreviewResult,
 } from './types'
 
 // ---------- 认证 ----------
@@ -200,3 +203,13 @@ export const adminDeleteCatalogModel = (id: number) => del<void>(`/api/admin/mod
 // 导出为文件下载（raw fetch + blob，见 BackupModal）；导入直接 POST 文件内容
 export const importConfig = (file: unknown) =>
   post<{ result: ConfigImportResult }>('/api/config/import', file)
+
+// ---------- 三层隐私保护 ----------
+export const getPrivacyPolicy = () => get<{ policy: PrivacyPolicy }>('/api/privacy/policy')
+export const updatePrivacyPolicy = (policy: PrivacyPolicy) =>
+  put<{ policy: PrivacyPolicy }>('/api/privacy/policy', policy)
+export const testPrivacy = (input: { text: string; isJson: boolean; policy?: PrivacyPolicy }) =>
+  post<{ result: PrivacyPreviewResult }>('/api/privacy/test', input)
+export const getPrivacyEvents = () => get<PrivacyAuditSnapshot>('/api/privacy/events')
+export const clearPrivacyEvents = () => del<void>('/api/privacy/events')
+export const clearPrivacyVault = () => post<void>('/api/privacy/vault/clear')

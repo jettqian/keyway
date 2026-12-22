@@ -13,8 +13,9 @@ import stats from './stats'
 import admin from './admin'
 import backup from './backup'
 import notify from './notify'
+import privacy from './privacy'
 
-const zh = Object.assign({}, common, layout, login, register, keys, channels, models, tokens, guide, logs, stats, admin, backup, notify)
+const zh = Object.assign({}, common, layout, login, register, keys, channels, models, tokens, guide, logs, stats, admin, backup, notify, privacy)
 
 export type DictKey = keyof typeof zh
 

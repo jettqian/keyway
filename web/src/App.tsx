@@ -7,6 +7,7 @@ import KeysPage from './pages/Keys'
 import ChannelsPage from './pages/Channels'
 import ModelsPage from './pages/Models'
 import TokensPage from './pages/Tokens'
+import PrivacyPage from './pages/Privacy'
 import GuidePage from './pages/Guide'
 import LogsPage from './pages/Logs'
 import StatsPage from './pages/Stats'
@@ -30,6 +31,7 @@ const router = createBrowserRouter([
       { path: 'channels/:id', element: <ChannelsPage /> },
       { path: 'models', element: <ModelsPage /> },
       { path: 'tokens', element: <TokensPage /> },
+      { path: 'privacy', element: <PrivacyPage /> },
       { path: 'guide', element: <GuidePage /> },
       { path: 'logs', element: <LogsPage /> },
       { path: 'stats', element: <StatsPage /> },

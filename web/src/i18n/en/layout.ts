@@ -4,6 +4,7 @@ export default {
   'layout.channels': 'Channels',
   'layout.models': 'Models',
   'layout.tokens': 'Tokens',
+  'layout.privacy': 'Privacy',
   'layout.guide': 'Guide',
   'layout.logs': 'Logs',
   'layout.stats': 'Stats',

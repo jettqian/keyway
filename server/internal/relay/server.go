@@ -16,6 +16,7 @@ import (
 	"keyway/internal/claude"
 	"keyway/internal/config"
 	"keyway/internal/httpx"
+	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/proxyman"
 	"keyway/internal/routing"
@@ -36,15 +37,16 @@ type Server struct {
 	Probe   *probe.Engine    // 按需线路预热（line_stats 缺失/过期时异步补测）
 	ChatGPT *chatgpt.Manager // ChatGPT 账号令牌管理（kind=chatgpt 密钥取有效 access_token，v1.5.81）
 	Claude  *claude.Manager  // Claude 账号令牌管理（kind=claude 密钥取有效 access_token）
+	Privacy *privacy.Engine  // 三层隐私保护引擎（L1 头白名单 / L2 元数据与环境清洗 / L3 内容脱敏与流式还原）
 
 	pool httpx.Pool
 	rr   map[int64]int64 // round_robin 渠道计数
 	rrMu sync.Mutex
 }
 
-func NewServer(st *store.Store, secret string, a *auth.Service, r *routing.Service, w *usage.Writer, pm *proxyman.Manager, cfg config.Config, bk *breaker.Engine, pb *probe.Engine, cg *chatgpt.Manager, cl *claude.Manager) *Server {
+func NewServer(st *store.Store, secret string, a *auth.Service, r *routing.Service, w *usage.Writer, pm *proxyman.Manager, cfg config.Config, bk *breaker.Engine, pb *probe.Engine, cg *chatgpt.Manager, cl *claude.Manager, pv *privacy.Engine) *Server {
 	return &Server{
-		Store: st, Secret: secret, Auth: a, Routing: r, Logs: w, PM: pm, Cfg: cfg, Breaker: bk, Probe: pb, ChatGPT: cg, Claude: cl,
+		Store: st, Secret: secret, Auth: a, Routing: r, Logs: w, PM: pm, Cfg: cfg, Breaker: bk, Probe: pb, ChatGPT: cg, Claude: cl, Privacy: pv,
 		pool: *httpx.NewPool(cfg.ResponseHeaderTimeoutSec),
 		rr:   map[int64]int64{},
 	}

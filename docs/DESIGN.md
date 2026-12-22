@@ -1,6 +1,17 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.83（与 PRD v1.5.87 对应，**OAuth 安全加固、ChatGPT 设备码登录与 Claude 账号接入**——
+- 版本：v1.84（与 PRD v1.5.88 对应，**独立三层隐私保护模块 `internal/privacy`**——
+  ① **L1 基础保护（`headers.go`，默认开启）**：请求头严格白名单 + 剥离客户端原 `User-Agent`、
+  真实 IP、Cloudflare 访客头、客户端自定义设备标识头与 `Cookie`/`Origin`/`Referer`；
+  ② **L2 增强保护（`enhanced.go`）**：清理 `metadata.user_id`/`user`/`safety_identifier`/
+  `prompt_cache_key`，清洗 `system`/`instructions`/`systemInstruction` 环境行，纯 Go 无损剥离
+  base64 JPEG（APP1 EXIF/XMP、COM 等）与 PNG（tEXt/zTXt/iTXt/eXIf/tIME）元数据块；
+  ③ **L3 内容保护（`redactor.go`/`stream.go`/`audit.go`）**：按用户 HMAC 稳定占位符
+  `{{TYPE_xxxxxxxx}}`（保 Prompt Caching）、跳过 `thinking` 签名块、支持 `redact`/`warn`/`block`
+  与 `neverMask`/自定义词/正则、非流式 JSON 与 SSE 跨分片流式还原（含嵌套工具参数 JSON 内层转义）、
+  内存 Vault 永不落盘、Fail-Closed 503 兜底；控制台新增 `/privacy` 与
+  `/api/privacy/{policy,test,events,vault/clear}` 接口）。
+  前版 v1.83（与 PRD v1.5.87 对应，**OAuth 安全加固、ChatGPT 设备码登录与 Claude 账号接入**——
   ① `relay.copyForwardHeaders` 剥离全部客户端真实 IP/反代头（`X-Forwarded-*`、`X-Real-IP`、
   `Forwarded`、`CF-*`、`True-Client-IP`、`Via`）与 `Cookie`/`Origin`/`Referer`/hop-by-hop 头；
   `httpx.safeCheckRedirect` 跨域剥离全部敏感头；`chatgpt.IsBackendURL` 收紧端口与
@@ -1637,6 +1648,9 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
 | POST /api/chatgpt/login/device/start；POST /api/chatgpt/login/device/poll | ChatGPT 设备码登录（默认推荐，支持代理出口与服务端轮询节流，v1.5.87） |
 | POST /api/chatgpt/login/start；POST /api/chatgpt/login/complete | ChatGPT PKCE 回调链接登录（备用，支持代理出口，v1.5.81/87） |
 | POST /api/claude/login/start；POST /api/claude/login/complete | Claude 官方远程授权码登录（PKCE + `code#state`，支持代理出口，v1.5.87） |
+| GET/PUT /api/privacy/policy | 读取/保存当前用户的三层隐私保护策略（L1 基础 / L2 增强 / L3 内容，v1.5.88） |
+| POST /api/privacy/test | 「试一试」实时脱敏与还原预览（不写内存 Vault、不记观测日志，v1.5.88） |
+| GET/DELETE /api/privacy/events；POST /api/privacy/vault/clear | 查询/清空隐私保护观测摘要（不含原值明文）；清空用户内存映射表（v1.5.88） |
 | GET/POST/PUT/DELETE /api/channels[/:id] | 渠道 CRUD（POST 支持可选 from_template_id：校验模板并计数，见 §9） |
 | GET /api/channels | 读取渠道及其模型列表（模型管理页数据源） |
 | GET /api/models/catalog | 全局模型目录（启用项，用户点选数据源，只读） |

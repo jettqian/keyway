@@ -372,3 +372,87 @@ export interface ConfigImportResult {
   tokensSkipped: number
   warnings: string[]
 }
+
+// ---------- 三层隐私保护 ----------
+
+export interface PrivacyCustomRule {
+  name: string
+  pattern: string
+  enabled: boolean
+}
+
+export interface PrivacyPolicy {
+  basic: {
+    enabled: boolean
+    headerWhitelist: boolean
+    stripUserAgent: boolean
+    extraAllowedHeaders?: string[]
+  }
+  enhanced: {
+    enabled: boolean
+    stripMetadata: boolean
+    stripSystemEnv: boolean
+    stripImageMeta: boolean
+  }
+  content: {
+    enabled: boolean
+    action: 'redact' | 'warn' | 'block'
+    restoreResponse: boolean
+    secrets: boolean
+    paths: boolean
+    emails: boolean
+    gitSsh: boolean
+    hostIdent: boolean
+    internalDomains: boolean
+    pii: boolean
+    publicIp: boolean
+    customDomains?: string[]
+    neverMask?: string[]
+    customTerms?: string[]
+    customRules?: PrivacyCustomRule[]
+  }
+}
+
+export interface PrivacyMatchSummary {
+  category: string
+  placeholder: string
+  length: number
+  preview: string
+  count: number
+}
+
+export interface PrivacyEvent {
+  id: number
+  createdAt: number
+  protocol: string
+  model: string
+  action: string
+  headersStripped: number
+  metadataStripped?: string[]
+  systemEnvStripped: number
+  imageMetaStripped: number
+  totalMatches: number
+  matches?: PrivacyMatchSummary[]
+}
+
+export interface PrivacyAuditSnapshot {
+  totalRequests: number
+  totalMatches: number
+  totalBlocked: number
+  byCategory: Record<string, number>
+  events: PrivacyEvent[]
+  vaultSize: number
+}
+
+export interface PrivacyPreviewResult {
+  output: string
+  restored: string
+  blocked: boolean
+  blockReason?: string
+  action: string
+  metadataStripped?: string[]
+  systemEnvStripped: number
+  imageMetaStripped: number
+  matches?: PrivacyMatchSummary[]
+  totalMatches: number
+}

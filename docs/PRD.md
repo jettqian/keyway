@@ -1,12 +1,28 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.87
+- 版本：v1.5.88
 - 日期：2026-12-22
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.88：**独立三层隐私保护模块（参考 magpie 设计）**——新增 `internal/privacy` 模块与控制台
+>   `/privacy`「隐私保护」独立页面，覆盖 OpenAI Chat / Responses / Anthropic Messages / Gemini 原生四条管线：
+>   ① **L1 基础保护（默认开启）**：请求头严格白名单模式（仅放行协议必需头），彻底剥离客户端真实 IP、
+>   原生 `User-Agent`、Cloudflare 访客头、客户端自定义设备标识头（`X-Device-*`/`X-Stainless-*`/
+>   `X-Claude-*` 等）与 `Cookie`/`Origin`/`Referer`；
+>   ② **L2 增强保护（按需开启）**：清理请求体中非必要用户/会话指纹（`metadata.user_id`、`user`、
+>   `safety_identifier`、`prompt_cache_key` 等）；清洗 System Prompt / Instructions 中 Claude Code /
+>   Codex 注入的环境信息（`Platform`、`OS Version`、`Shell`、`Hostname`、`Working directory` 等，与 L3
+>   路径脱敏协同时保留工作目录并用可逆占位符替换）；无损剥离 base64 JPEG/PNG 图片的 EXIF/XMP/tEXt/iTXt/
+>   zTXt 元数据块；
+>   ③ **L3 内容保护（按需开启）**：递归扫描消息与工具调用结果（严格跳过 `thinking` 签名块），支持密钥凭据、
+>   本机路径前缀、邮箱（豁免 `example.com`/`.test`/`.invalid`）、Git/SSH、主机标识、内部域名、PII（校验位/
+>   Luhn）与自定义词/正则，以及 `neverMask` 白名单；生成按用户稳定的 HMAC 占位符 `{{TYPE_xxxxxxxx}}`
+>   （不破坏 Prompt Caching）；支持 `redact` / `warn` / `block` 三种动作；响应侧支持非流式 JSON 与
+>   流式 SSE（含正文与工具调用 JSON 参数跨分片拼接）无损换回原值；原值仅驻留内存永不落盘，提供「试一试」
+>   实时预览与观测摘要页；引擎异常按 Fail-Closed 返回 503 绝不明文放行。
 > - v1.5.87：**OAuth 登录转发安全加固、ChatGPT 设备码登录与 Claude 账号接入**（FR-K9~K12，§5.2）——
 >   ① **安全与漏洞修复**：`copyForwardHeaders` 彻底剥离反代/边缘注入的客户端真实 IP 头（`X-Forwarded-*`、`X-Real-IP`、`Forwarded`、`CF-*`、`True-Client-IP`、`Via`）以及 `Cookie`、`Origin`、`Referer`、`Sec-Fetch-*`、hop-by-hop 头，防止向 OpenAI/Anthropic 等上游泄露用户真实 IP 与 `keyway_session` Cookie；修复 `doRefresh` 漏更新 `RefreshedAt` 导致 7 小时后每次请求重复刷新令牌的 Bug；修复 401 自愈 `ForceRefresh` 与 `EnsureFresh` 绕过死令牌退避的问题；`ProbeKeys` 改为遵循渠道 `proxy_policy`，不再绕过 `proxy_only` 直连暴露服务器 IP；`httpx` 跨域重定向剥离全部敏感头；`chatgpt.IsBackendURL` 额外校验标准端口与 `/backend-api/codex` 路径前缀；
 >   ② **ChatGPT 设备码登录（Device Auth）**：默认采用 OpenAI Codex 官方设备码登录流程（`auth.openai.com/api/accounts/deviceauth/usercode` → `auth.openai.com/codex/device` → 服务端节流轮询换取 OAuth 令牌），无需 `localhost:1455` 报错页与手工复制回调 URL；保留原 PKCE 回调链接作为备用模式；登录与刷新支持选择已有公共代理或自定义代理（`GET /api/proxies`），手动刷新自动复用绑定渠道的首选代理；
