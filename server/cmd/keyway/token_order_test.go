@@ -151,4 +151,17 @@ func TestTokenChannelOrder与启用集合分离(t *testing.T) {
 	if w := c.do("PUT", fmt.Sprintf("/api/tokens/%d", tokenID), map[string]any{"channelOrder": []int64{999}}, true); w.Code != 400 {
 		t.Fatalf("越权 channelOrder 应 400，得到 %d", w.Code)
 	}
+
+	// 删除唯一开启的渠道后，保留其余关闭渠道的位置，再加入渠道时不携带失效引用。
+	if w := c.do("DELETE", fmt.Sprintf("/api/channels/%d", ch1), nil, true); w.Code != 200 {
+		t.Fatalf("删除渠道失败: %d %s", w.Code, w.Body.String())
+	}
+	dto = put(map[string]any{"name": "清理后"})
+	if !dto.Restricted {
+		t.Fatal("删除最后一个启用渠道后应保持限定")
+	}
+	assertIDs("删除后 channelIds", dto.ChannelIDs, nil)
+	assertIDs("删除后 channelOrder", dto.ChannelOrder, []int64{ch2, ch3})
+	dto = put(map[string]any{"channelIds": []int64{ch3}, "channelOrder": dto.ChannelOrder})
+	assertIDs("再次启用 channelIds", dto.ChannelIDs, []int64{ch3})
 }

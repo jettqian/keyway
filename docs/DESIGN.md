@@ -1,6 +1,9 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.87（对应 PRD v1.5.91）。后端 `DefaultPolicy` 和控制台 `DEFAULT_POLICY` 同步启用
+- 版本：v1.88（对应 PRD v1.5.92）。删除渠道与清理同用户令牌的 `channel_id`、`channel_ids_json`、
+  `channel_order_json` 在同一事务中执行，保留 `restricted`。前端按当前渠道列表过滤历史引用后
+  生成摘要和面板配置，保存时仍由后端校验归属。
+  前版 v1.87（对应 PRD v1.5.91）。后端 `DefaultPolicy` 和控制台 `DEFAULT_POLICY` 同步启用
   L2 的 `stripMetadata` 以及 L3 的 `redact` 与 `restoreResponse`。环境和图片清洗只按用户选择启用。
   读取持久化策略时保留显式开关，不批量改写数据库。
   前版 v1.86（对应 PRD v1.5.90）。`internal/privacy/metadata.go` 在 L2 开启且

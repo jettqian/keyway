@@ -690,8 +690,13 @@ func (s *Server) handleUpdateChannel(c *gin.Context) {
 
 func (s *Server) handleDeleteChannel(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	res := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).Delete(&store.Channel{})
-	if res.RowsAffected == 0 {
+	deleted, err := s.Store.DeleteChannel(c.Request.Context(), currentUser(c).ID, id)
+	if err != nil {
+		c.Error(err)
+		s.fail(c, http.StatusInternalServerError, "删除渠道失败")
+		return
+	}
+	if !deleted {
 		s.fail(c, http.StatusNotFound, "渠道不存在")
 		return
 	}

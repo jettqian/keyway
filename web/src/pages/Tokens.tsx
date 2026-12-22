@@ -9,6 +9,7 @@ import { listTokens, createToken, updateToken, revokeToken, deleteToken, revealT
 import type { GatewayToken, Channel } from '../api/types'
 import { formatDateTime } from '../format'
 import { copyText } from '../copy'
+import { liveTokenChannels } from './tokenChannels'
 import { useI18n } from '../i18n'
 
 // 渠道行样式（渠道面板列表行）
@@ -202,6 +203,7 @@ const TokensPage: React.FC = () => {
   const { t, locale } = useI18n()
   const [tokens, setTokens] = React.useState<GatewayToken[]>([])
   const [channels, setChannels] = React.useState<Channel[]>([])
+  const channelNames = React.useMemo(() => new Map(channels.map((c) => [c.id, c.name])), [channels])
   const [loading, setLoading] = React.useState(true)
   const [modalOpen, setModalOpen] = React.useState(false)
   const [created, setCreated] = React.useState<string | null>(null)
@@ -311,10 +313,10 @@ const TokensPage: React.FC = () => {
             dataIndex: 'channelIds',
             width: 230,
             render: (_: number[] | undefined, tk: GatewayToken) => {
-              const ids = tk.channelIds ?? (tk.channelId ? [tk.channelId] : [])
-              const names = ids.map((id) => channels.find((c) => c.id === id)?.name ?? `#${id}`)
+              const scope = liveTokenChannels(tk, channelNames)
+              const names = scope.channelIds.map((id) => channelNames.get(id))
               const head = names.slice(0, 2).join(locale === 'zh' ? '、' : ', ')
-              const summary = ids.length === 0 ? (tk.restricted ? t('tokens.allClosed') : t('tokens.unrestrictedAll')) : names.length > 2 ? t('tokens.andMore', { head, count: names.length }) : head
+              const summary = names.length === 0 ? (tk.restricted ? t('tokens.allClosed') : t('tokens.unrestrictedAll')) : names.length > 2 ? t('tokens.andMore', { head, count: names.length }) : head
               if (tk.revoked) return <span className="text-tertiary">{summary}</span>
               return (
                 <Popover
@@ -322,7 +324,7 @@ const TokensPage: React.FC = () => {
                   placement="rightTop"
                   overlayStyle={{ maxWidth: 600 }}
                   title={t('tokens.channelScopeOrder', { name: tk.name })}
-                  content={<TokenChannels token={tk} channels={channels} onSaved={applyTokenUpdate} />}
+                  content={<TokenChannels token={{ ...tk, ...scope }} channels={channels} onSaved={applyTokenUpdate} />}
                 >
                   <a className="channel-pill" title={t('tokens.clickToConfigure')}>
                     <span className="channel-pill-text">{summary}</span>
