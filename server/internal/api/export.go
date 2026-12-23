@@ -30,7 +30,7 @@ func writeCSV(c *gin.Context, filename string, header []string, rows [][]string)
 
 func (s *Server) handleLogsExport(c *gin.Context) {
 	u := currentUser(c)
-	q := usage.LogQuery{Page: 1, PageSize: 10000, Model: c.Query("model")}
+	q := usage.LogQuery{Page: 1, PageSize: 10000, Model: c.Query("model"), ClientIP: c.Query("clientIp")}
 	if v := c.Query("channelId"); v != "" {
 		id, _ := strconv.ParseInt(v, 10, 64)
 		q.ChannelID = &id
@@ -50,6 +50,7 @@ func (s *Server) handleLogsExport(c *gin.Context) {
 		}
 		rows = append(rows, []string{
 			time.Unix(l.CreatedAt, 0).Format("2006-01-02 15:04:05"),
+			l.ClientIP,
 			channelName,
 			derefStr(l.LineURL), derefStr(l.Via),
 			derefStr(l.Protocol), derefStr(l.Model), derefStr(l.UpstreamModel),
@@ -63,7 +64,7 @@ func (s *Server) handleLogsExport(c *gin.Context) {
 		})
 	}
 	writeCSV(c, "keyway-logs.csv",
-		[]string{"时间", "渠道", "线路", "路径", "协议", "模型", "上游模型", "推理强度", "状态码",
+		[]string{"时间", "来源IP", "渠道", "线路", "路径", "协议", "模型", "上游模型", "推理强度", "状态码",
 			"输入tokens", "输出tokens", "缓存tokens", "费用USD", "错误"},
 		rows)
 }

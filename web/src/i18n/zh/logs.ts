@@ -19,6 +19,8 @@ export default {
   'logs.totalShort': '总 ',
   'logs.upstreamModel': '上游模型',
   'logs.key': '密钥',
+  'logs.clientIp': '来源 IP',
+  'logs.userAgent': 'User-Agent',
   'logs.allLogs': '全部',
   'logs.failuresOnly': '仅失败',
 }

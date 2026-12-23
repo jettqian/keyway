@@ -2,7 +2,9 @@ package relay
 
 import (
 	"net/http"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"keyway/internal/convert"
 )
@@ -118,5 +120,28 @@ func TestCopyForwardHeadersStripsIPAndSensitive(t *testing.T) {
 		if got := dst.Get(k); got != want {
 			t.Errorf("正常协议头 %s 应保留 %q，实际 %q", k, want, got)
 		}
+	}
+}
+
+// TestTruncateUserAgent 落库 User-Agent 的长度截断（≤512B 且不撕裂多字节字符）
+func TestTruncateUserAgent(t *testing.T) {
+	ascii := strings.Repeat("a", 600)
+	if got := truncateUserAgent(ascii); len(got) != 512 {
+		t.Fatalf("ASCII 超长应截到 512B，实际 %d", len(got))
+	}
+	if got := truncateUserAgent(strings.Repeat("a", 100)); len(got) != 100 {
+		t.Fatalf("短 UA 应原样保留，实际 %d", len(got))
+	}
+	// 多字节边界：以中文填充，截断点落在 UTF-8 续字节中间时应回退到字符边界
+	cjk := strings.Repeat("中", 200) // 每字符 3B，共 600B，512B 处必然撕裂
+	got := truncateUserAgent(cjk)
+	if !utf8.ValidString(got) {
+		t.Fatalf("截断后应为合法 UTF-8，实际 %q", got)
+	}
+	if want := len(strings.Repeat("中", 170)); len(got) != want { // 170×3 = 510B
+		t.Fatalf("多字节截断应回退到 510B（170 个完整字符），实际 %dB", len(got))
+	}
+	if got := truncateUserAgent(""); got != "" {
+		t.Fatalf("空 UA 应保持空串，实际 %q", got)
 	}
 }

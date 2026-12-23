@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -1384,7 +1385,36 @@ func (s *Server) submitLogWithError(c *gin.Context, a attempt, inbound, model, u
 			l.ReasoningEffort = &effort
 		}
 	}
+	// 入站来源快照（tokenAuth 在隐私头清洗前采集）：老调用方未经 tokenAuth
+	// 时不落来源，保持空串
+	if v, ok := c.Get(ctxClientIPKey); ok {
+		if ip, ok := v.(string); ok && ip != "" {
+			l.ClientIP = ip
+		}
+	}
+	if v, ok := c.Get(ctxUserAgentKey); ok {
+		if ua, ok := v.(string); ok && ua != "" {
+			l.UserAgent = ua
+		}
+	}
 	s.Logs.Submit(l)
+}
+
+// maxUserAgentBytes 入站 User-Agent 落库截断上限（与 error 摘要一致取 512B）
+const maxUserAgentBytes = 512
+
+// truncateUserAgent User-Agent 截断：超长头截到 512B 并回退到完整 UTF-8
+// 字符边界（不撕裂多字节字符），防止超长头膨胀存储
+func truncateUserAgent(ua string) string {
+	if len(ua) <= maxUserAgentBytes {
+		return ua
+	}
+	ua = ua[:maxUserAgentBytes]
+	// 末尾残缺的多字节序列逐字节回退（UTF-8 最长 4B，至多回退 3 次）
+	for i := 0; i < 3 && len(ua) > 0 && !utf8.ValidString(ua); i++ {
+		ua = ua[:len(ua)-1]
+	}
+	return ua
 }
 
 func requestWantsStream(rawBody []byte) bool {
@@ -1397,6 +1427,13 @@ func requestWantsStream(rawBody []byte) bool {
 
 // ctxEffortKey 请求解析出的推理强度暂存于 gin.Context（submitLogWithError 统一取用）
 const ctxEffortKey = "kw_effort"
+
+// ctxClientIPKey / ctxUserAgentKey 入站来源快照暂存于 gin.Context
+// （tokenAuth 在隐私头清洗前采集，submitLogWithError 统一取用落库）
+const (
+	ctxClientIPKey  = "kw_client_ip"
+	ctxUserAgentKey = "kw_user_agent"
+)
 
 // reasoningEffortOf 解析入站请求的推理强度（未开启返回空串）：
 //   - openai（chat / responses）：顶层 reasoning_effort，或 reasoning.effort

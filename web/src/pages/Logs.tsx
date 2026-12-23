@@ -134,8 +134,9 @@ const LogsPage: React.FC = () => {
           ),
           expandedRowRender: (l) => {
             const items: React.ReactNode[] = []
-            const meta = (label: string, value: React.ReactNode) => items.push(
-              <span key={label} style={{ whiteSpace: 'nowrap' }}>
+            // wrap=false 的项（超长 UA）允许换行并限宽，避免撑爆展开区
+            const meta = (label: string, value: React.ReactNode, wrap = false) => items.push(
+              <span key={label} style={wrap ? { maxWidth: 720 } : { whiteSpace: 'nowrap' }}>
                 <span className="text-tertiary">{label}：</span>
                 {value}
               </span>,
@@ -144,6 +145,15 @@ const LogsPage: React.FC = () => {
             if (l.upstreamModel && l.upstreamModel !== l.model) meta(t('logs.upstreamModel'), l.upstreamModel)
             if (l.protocol) meta(t('logs.protocol'), l.protocol)
             if (l.reasoningEffort) meta(t('logs.reasoningEffort'), l.reasoningEffort)
+            meta(t('logs.clientIp'), l.clientIp || '—')
+            if (l.userAgent) meta(
+              t('logs.userAgent'),
+              // UA 较长（后端截断 ≤512B）：可复制、按字符断行不撑爆布局
+              <Typography.Text copyable={{ text: l.userAgent }} style={{ wordBreak: 'break-all' }}>
+                {l.userAgent}
+              </Typography.Text>,
+              true,
+            )
             const kn = keyName(l.keyId)
             if (kn) meta(t('logs.key'), kn)
             return (
@@ -160,6 +170,14 @@ const LogsPage: React.FC = () => {
         }}
         columns={[
           { title: t('common.time'), dataIndex: 'createdAt', width: 150, className: 'cell-time', render: (v: number | string) => formatDateTime(v) },
+          {
+            // 来源 IP（v1.5.94）：紧凑展示，空（历史日志）显示 —，悬停完整值
+            title: t('logs.clientIp'),
+            dataIndex: 'clientIp',
+            width: 120,
+            className: 'cell-time',
+            render: (v?: string | null) => (v ? <span title={v}>{v}</span> : <span className="text-tertiary">—</span>),
+          },
           {
             title: t('logs.channel'),
             dataIndex: 'channelName',

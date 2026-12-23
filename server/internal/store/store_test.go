@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
 	"keyway/internal/crypto"
@@ -40,7 +42,7 @@ var expectedColumns = map[string][]string{
 	"proxy_usage":       {"user_id", "proxy_id", "day", "bytes"},
 	"tokens":            {"id", "user_id", "name", "key_enc", "key_prefix", "key_hash", "channel_id", "channel_ids_json", "channel_order_json", "restricted", "model_scope", "expires_at", "revoked", "created_at"},
 	"model_pricing":     {"model", "input_per_m", "cached_input_per_m", "cache_write_per_m", "output_per_m", "currency", "source", "updated_at"},
-	"logs":              {"id", "created_at", "user_id", "token_id", "channel_id", "template_source_id", "line_url", "via", "key_id", "protocol", "model", "upstream_model", "status_code", "ttft_ms", "total_ms", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_effort", "input_cost", "output_cost", "error"},
+	"logs":              {"id", "created_at", "user_id", "token_id", "channel_id", "template_source_id", "line_url", "via", "key_id", "protocol", "model", "upstream_model", "status_code", "ttft_ms", "total_ms", "prompt_tokens", "completion_tokens", "cached_tokens", "cache_write_tokens", "reasoning_effort", "input_cost", "output_cost", "client_ip", "user_agent", "error"},
 	"invite_codes":      {"code", "created_by", "used_by", "used_at"},
 	"settings":          {"key", "value"},
 	"breaker_states":    {"channel_id", "model", "fail_count", "opened_at", "cooldown_until", "last_error", "updated_at"},
@@ -340,6 +342,75 @@ func TestLogCRUD(t *testing.T) {
 	}
 	if got.Error != nil || got.LineURL != nil || got.Via != nil {
 		t.Fatalf("未填列应为 NULL: %+v", got)
+	}
+}
+
+// TestLogLegacyMigrate 老库平滑迁移：v1.5.94 之前的 logs 表无 client_ip / user_agent
+// 列，存量记录打开后应自动补列（默认空串）且旧行读出不报错
+func TestLogLegacyMigrate(t *testing.T) {
+	dir := t.TempDir()
+	// 手工建 v1.5.93 版 schema 的 logs 表并写入一条历史日志
+	legacy, err := gorm.Open(sqlite.Open("file:"+dir+"/keyway.db"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("打开老库失败: %v", err)
+	}
+	if err := legacy.Exec(`CREATE TABLE logs (
+		id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL,
+		user_id INTEGER NOT NULL, token_id INTEGER, channel_id INTEGER,
+		line_url TEXT, via TEXT, key_id INTEGER,
+		protocol TEXT, model TEXT, upstream_model TEXT, status_code INTEGER,
+		ttft_ms INTEGER, total_ms INTEGER,
+		prompt_tokens INTEGER, completion_tokens INTEGER,
+		cached_tokens INTEGER, cache_write_tokens INTEGER, reasoning_effort TEXT,
+		input_cost REAL, output_cost REAL, error TEXT)`).Error; err != nil {
+		t.Fatalf("建老版 logs 表失败: %v", err)
+	}
+	if err := legacy.Exec(`INSERT INTO logs (id, created_at, user_id, model, status_code) VALUES (1, 100, 7, 'legacy-model', 200)`).Error; err != nil {
+		t.Fatalf("写入历史日志失败: %v", err)
+	}
+	if sql, err := legacy.DB(); err == nil {
+		sql.Close()
+	}
+
+	// 正常打开：AutoMigrate 补列，老记录读出为空串不报错
+	st, err := Open(Options{DataDir: dir})
+	if err != nil {
+		t.Fatalf("老库迁移打开失败: %v", err)
+	}
+	defer st.Close()
+	var cols []string
+	if err := st.db.Raw("SELECT name FROM pragma_table_info('logs')").Scan(&cols).Error; err != nil {
+		t.Fatal(err)
+	}
+	has := func(name string) bool {
+		for _, c := range cols {
+			if c == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("client_ip") || !has("user_agent") {
+		t.Fatalf("迁移后应补建 client_ip/user_agent 列，实际列: %v", cols)
+	}
+	var old Log
+	if err := st.db.First(&old, 1).Error; err != nil {
+		t.Fatalf("读取历史日志失败: %v", err)
+	}
+	if old.ClientIP != "" || old.UserAgent != "" {
+		t.Fatalf("历史日志来源字段应为空串，实际 %q/%q", old.ClientIP, old.UserAgent)
+	}
+	// 新日志带来源信息写入与读回
+	n := &Log{UserID: 7, ClientIP: "10.0.0.8", UserAgent: "claude-cli/1.0.24"}
+	if err := st.db.Create(n).Error; err != nil {
+		t.Fatalf("写入新日志失败: %v", err)
+	}
+	var back Log
+	if err := st.db.First(&back, n.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if back.ClientIP != "10.0.0.8" || back.UserAgent != "claude-cli/1.0.24" {
+		t.Fatalf("来源信息读回不一致: %+v", back)
 	}
 }
 

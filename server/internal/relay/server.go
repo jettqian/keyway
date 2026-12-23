@@ -131,6 +131,11 @@ func (s *Server) GeminiTokenAuth() gin.HandlerFunc {
 
 func (s *Server) tokenAuth(protocol, keyHeader string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// 在出站隐私头清洗（L1 可能剥离 User-Agent）之前快照入站来源信息，
+		// 供 submitLogWithError 落库溯源；ClientIP 优先取可信反代头
+		// （X-Forwarded-For / X-Real-IP，gin 默认信任全部代理），无反代头回退 RemoteAddr
+		c.Set(ctxClientIPKey, c.ClientIP())
+		c.Set(ctxUserAgentKey, truncateUserAgent(c.Request.UserAgent()))
 		raw := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
 		if raw == "" {
 			raw = c.GetHeader(keyHeader)

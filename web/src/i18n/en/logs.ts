@@ -18,6 +18,8 @@ export default {
   'logs.totalShort': '· T ',
   'logs.upstreamModel': 'Upstream Model',
   'logs.key': 'Key',
+  'logs.clientIp': 'Source IP',
+  'logs.userAgent': 'User-Agent',
   'logs.allLogs': 'All',
   'logs.failuresOnly': 'Failures only',
 }

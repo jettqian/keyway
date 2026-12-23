@@ -266,7 +266,8 @@ type LogQuery struct {
 	ChannelID  *int64
 	Model      string
 	StatusCode *int
-	FailedOnly bool // 仅看失败：error 非空（跨状态码——含 200+错误摘要的流内失败）
+	FailedOnly bool   // 仅看失败：error 非空（跨状态码——含 200+错误摘要的流内失败）
+	ClientIP   string // 来源 IP 精确匹配（v1.5.94；空 = 不过滤）
 }
 
 // QueryLogs 查询日志（userID 为 nil 时管理员查全部）
@@ -292,6 +293,9 @@ func QueryLogs(db *gorm.DB, userID *int64, q LogQuery) ([]store.Log, int64, erro
 	}
 	if q.FailedOnly {
 		tx = tx.Where("error IS NOT NULL AND error != ''")
+	}
+	if q.ClientIP != "" {
+		tx = tx.Where("client_ip = ?", q.ClientIP)
 	}
 	var total int64
 	if err := tx.Count(&total).Error; err != nil {

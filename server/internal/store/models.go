@@ -241,7 +241,9 @@ type Log struct {
 	ReasoningEffort  *string  `gorm:"column:reasoning_effort"`   // 推理强度：openai reasoning_effort（chat）/reasoning.effort（responses）原值；anthropic thinking.budget_tokens 归一为 thinking:N；NULL = 未开启或历史数据
 	InputCost        *float64 `gorm:"column:input_cost"`         // 写入时快照；未定价为 NULL
 	OutputCost       *float64 `gorm:"column:output_cost"`
-	Error            *string  `gorm:"column:error"` // 截断 512B
+	ClientIP         string   `gorm:"column:client_ip;not null;default:''"`  // 调用来源 IP（v1.5.94；老记录为空串）
+	UserAgent        string   `gorm:"column:user_agent;not null;default:''"` // 入站 User-Agent（≤512B 截断；老记录为空串）
+	Error            *string  `gorm:"column:error"`                          // 截断 512B
 }
 
 func (Log) TableName() string { return "logs" }

@@ -1,6 +1,15 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.89（对应 PRD v1.5.93）。新增公开只读模型汇总（§11.4），从同一数据库快照
+- 版本：v1.90（对应 PRD v1.5.94）。日志来源溯源：`logs` 表新增 `client_ip`、
+  `user_agent` 列（AutoMigrate 平滑迁移，老记录空串）；`tokenAuth` 中间件在
+  出站隐私头清洗之前快照 `c.ClientIP()`（gin 默认信任反代头 X-Forwarded-For /
+  X-Real-IP，无反代头回退 RemoteAddr）与入站 `User-Agent`（`truncateUserAgent`
+  截断 ≤512B，回退到完整 UTF-8 边界），经 `gin.Context`（`kw_client_ip` /
+  `kw_user_agent`）传递，`submitLogWithError` 统一落库（成功与失败请求均记录，
+  probe 探测不经该链路不写 logs）；`GET /api/logs` DTO 返回 `clientIp` /
+  `userAgent` 并支持 `clientIp` 精确筛选（沿用用户隔离），CSV 导出新增「来源IP」列；
+  日志页列表紧凑展示来源 IP（空显示 —），展开面板展示来源 IP 与可复制 User-Agent。
+  前版 v1.89（对应 PRD v1.5.93）。新增公开只读模型汇总（§11.4），从同一数据库快照
   聚合价目、费用和渠道健康状态，按固定字段返回模型与 CLI 家族可用性。
   前版 v1.88（对应 PRD v1.5.92）。删除渠道与清理同用户令牌的 `channel_id`、`channel_ids_json`、
   `channel_order_json` 在同一事务中执行，保留 `restricted`。前端按当前渠道列表过滤历史引用后
@@ -696,8 +705,10 @@ CREATE TABLE logs (
   cached_tokens INTEGER,                   -- 缓存读 token（归一化）
   cache_write_tokens INTEGER,              -- 缓存写 token（归一化，anthropic 专有）
   reasoning_effort TEXT,                   -- 推理强度（v1.5.53）：openai 原值 /
-                                           --   anthropic thinking:N；NULL = 未开启
+                                            --   anthropic thinking:N；NULL = 未开启
   input_cost REAL, output_cost REAL,       -- 写入时快照；未定价为 NULL
+  client_ip TEXT NOT NULL DEFAULT '',      -- 调用来源 IP（v1.5.94；老记录空串）
+  user_agent TEXT NOT NULL DEFAULT '',     -- 入站 User-Agent（v1.5.94；≤512B 截断）
   error TEXT                               -- 截断 512B
 );
 CREATE INDEX idx_logs_time ON logs(created_at);
@@ -1682,7 +1693,7 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
 | PUT /api/tokens/:id | 更新令牌（名称 / 限定渠道；`channelIds` 启用集合（顺序即路由优先级）、`channelOrder` 面板顺序（含已关闭渠道，纯 UI）、`restricted` 限定标志三者分离——限定 + 空启用集合 = 全部临时停用（路由零候选），开关渠道不改变顺序） |
 | POST /api/tokens/:id/reveal | 所属用户回看完整令牌（复制密钥按钮数据源） |
 | POST /api/tokens/:id/revoke | 吊销令牌（立即失效，保留记录） |
-| GET /api/logs | 自己的日志（分页/过滤；`failed=1` 仅看失败——error 非空跨状态码，含流内失败行，v1.5.56） |
+| GET /api/logs | 自己的日志（分页/过滤；`failed=1` 仅看失败——error 非空跨状态码，含流内失败行，v1.5.56；`clientIp` 来源 IP 精确筛选，DTO 含 `clientIp`/`userAgent`，v1.5.94） |
 | GET /api/stats | 自己的统计（含最近生效流量 recent：同渠道同模型去重后的最新 5 个组合，含实际线路 lineUrl/via；start/end 自定义时间窗，缺省 days） |
 | GET /api/stats/links | 本人渠道的渠道×模型链路状态（尝试口径聚合 + 熔断快照叠加，熔断中零尝试也展示；v1.44） |
 | GET /api/exchange-rate | 当前生效 USD→CNY 汇率与元信息（rate/mode/source/updatedAt，与计费同源；费用估算人民币折算展示用，v1.5.79） |

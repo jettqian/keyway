@@ -53,6 +53,8 @@ func (s *Server) handleLogs(c *gin.Context) {
 		q.ChannelID = &id
 	}
 	q.Model = c.Query("model")
+	// 来源 IP 精确筛选（v1.5.94）：日志列表已按用户隔离，仅匹配本人请求的来源
+	q.ClientIP = c.Query("clientIp")
 	if v := c.Query("statusCode"); v != "" {
 		code, _ := strconv.Atoi(v)
 		q.StatusCode = &code
@@ -80,6 +82,8 @@ func (s *Server) handleLogs(c *gin.Context) {
 			"promptTokens": l.PromptTokens, "completionTokens": l.CompletionTokens,
 			"cachedTokens": l.CachedTokens, "cacheWriteTokens": l.CacheWriteTokens,
 			"reasoningEffort": l.ReasoningEffort,
+			"clientIp":        l.ClientIP,
+			"userAgent":       l.UserAgent,
 			"inputCost":       l.InputCost, "outputCost": l.OutputCost,
 			"error": l.Error,
 		}

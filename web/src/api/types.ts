@@ -168,6 +168,10 @@ export interface LogEntry {
   cacheWriteTokens: number
   /** 推理强度：openai reasoning_effort 原值 / anthropic thinking:N；null = 未开启 */
   reasoningEffort?: string | null
+  /** 调用来源 IP（v1.5.94；历史日志为空） */
+  clientIp?: string | null
+  /** 入站 User-Agent（≤512B 截断；历史日志为空） */
+  userAgent?: string | null
   inputCost: number | null
   outputCost: number | null
   error: string

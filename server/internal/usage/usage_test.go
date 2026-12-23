@@ -513,6 +513,45 @@ func TestQueryLogs仅看失败(t *testing.T) {
 	}
 }
 
+// TestQueryLogs来源IP过滤：client_ip 精确匹配（v1.5.94），历史空串行不命中任何 IP 筛选
+func TestQueryLogs来源IP过滤(t *testing.T) {
+	st, err := store.Open(store.Options{DataDir: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	db := st.DB()
+
+	logs := []store.Log{
+		{CreatedAt: 100, UserID: 1, ChannelID: i64p(1), Model: strp("m1"), StatusCode: intp(200), ClientIP: "10.0.0.8"},
+		{CreatedAt: 200, UserID: 1, ChannelID: i64p(1), Model: strp("m1"), StatusCode: intp(200), ClientIP: "10.0.0.9"},
+		{CreatedAt: 300, UserID: 1, ChannelID: i64p(1), Model: strp("m1"), StatusCode: intp(200)}, // 历史行，无来源
+	}
+	for i := range logs {
+		if err := db.Create(&logs[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uid := int64(1)
+	got, total, err := QueryLogs(db, &uid, LogQuery{ClientIP: "10.0.0.8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(got) != 1 || got[0].ClientIP != "10.0.0.8" {
+		t.Fatalf("来源 IP 过滤应命中 1 条 10.0.0.8，实际 total=%d got=%+v", total, got)
+	}
+	// 用户隔离仍然生效：他人按同 IP 查询不可见
+	other := int64(2)
+	_, total, err = QueryLogs(db, &other, LogQuery{ClientIP: "10.0.0.8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 {
+		t.Fatalf("跨用户不应查到日志，实际 %d 条", total)
+	}
+}
+
 // 目录「关联价目」参与计价（v1.5.63，v1.5.64 调整优先级）：**关联价优先于一切名称
 // 直查**（上游名/裸名条目仅作未关联时的兜底）；关联名未定价时回退名称直查
 func TestCatalogAliasPricing(t *testing.T) {
