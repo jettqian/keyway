@@ -1,6 +1,18 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.90（对应 PRD v1.5.94）。日志来源溯源：`logs` 表新增 `client_ip`、
+- 版本：v1.91（对应 PRD v1.5.95）。**标准客户端原样透传与失败切换错误隔离**：
+  ① `privacy.Policy` 新增 `version`（`currentPolicyVersion = 2`），`DefaultPolicy` 与前端
+  `web/src/pages/Privacy.tsx` `DEFAULT_POLICY` 默认关闭 L1/L2/L3，原样透传标准客户端请求头
+  （`User-Agent`、`X-Stainless-*`、`x-app`、`anthropic-beta` 等）与 `metadata.user_id`（`FilterHeaders`
+  仍强制剥离 `isHardForbiddenHeader` 与 `Connection` 动态头）；`getCompiled` 加载数据库旧版策略
+  （`version < 2`）时自动平滑降级并回写为 v2 默认关闭策略，`SavePolicy` 写入 `version = 2` 以保留升级后
+  的显式配置；
+  ② `relay.buildUpstreamRequest` 在 `anthropic → anthropic` 同协议转发时通过 `appendAnthropicMessagesQuery`
+  透传客户端查询参数（如 `?beta=true`，仅剔除 `key`/`api_key`）；
+  ③ `relay` 与 `HandleOpenAIResponses` 在网络错误、HTML 拦截与流式首帧未提交分支清空过期 `lastStatus` /
+  `lastBody` / `lastRetryAfter`，在 4xx/5xx 分支重置 `lastRetryAfter`，确保最终透传状态码、错误体、
+  `Retry-After` 与 `[keyway·渠道·线路]` 标注严格来自同一次末次失败尝试。
+  前版 v1.90（对应 PRD v1.5.94）。日志来源溯源：`logs` 表新增 `client_ip`、
   `user_agent` 列（AutoMigrate 平滑迁移，老记录空串）；`tokenAuth` 中间件在
   出站隐私头清洗之前快照 `c.ClientIP()`（gin 默认信任反代头 X-Forwarded-For /
   X-Real-IP，无反代头回退 RemoteAddr）与入站 `User-Agent`（`truncateUserAgent`

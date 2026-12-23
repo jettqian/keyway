@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -242,6 +243,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 			}
 			resp, _, err := s.sendUpstream(a, "POST", endpoint, reqBody, probe.Stream)
 			if err != nil {
+				lastStatus, lastBody, lastRetryAfter = 0, nil, ""
 				lastErr = err.Error()
 				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
 				if !errors.Is(err, errKeyUnavailable) { // 凭据问题已记在密钥上，不污染渠道状态
@@ -254,6 +256,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 				// 上游返回 HTML（2xx SPA 回退 / 边缘拦截页）：线路问题而非密钥问题，换组合
 				io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
+				lastStatus, lastBody, lastRetryAfter = 0, nil, ""
 				lastErr = htmlErrorSummary(resp, "/responses ")
 				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
 				s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, lastErr)
@@ -270,6 +273,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 				s.Routing.MarkKeyError(a.key.ID, fmt.Sprintf("上游 %d", resp.StatusCode))
 				lastErr = upstreamStatusError(resp.StatusCode, lastBody)
 				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
+				lastRetryAfter = ""
 				if resp.StatusCode == http.StatusTooManyRequests {
 					lastRetryAfter = resp.Header.Get("Retry-After")
 				}
@@ -282,6 +286,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 				resp.Body.Close()
 				lastErr = upstreamStatusError(resp.StatusCode, lastBody)
 				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
+				lastRetryAfter = ""
 				if resp.StatusCode == http.StatusServiceUnavailable {
 					lastRetryAfter = resp.Header.Get("Retry-After")
 				}
@@ -293,6 +298,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 			if probe.Stream {
 				u, ttft, total, fate, summary, committed := s.streamResponse(c, a, "openai", resp, reqStart, 0, dialectResponses, privSess)
 				if !committed {
+					lastStatus, lastBody, lastRetryAfter = 0, nil, ""
 					lastErr = summary
 					lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
 					s.Routing.MarkChannelStatus(rc.Channel.ID, false, summary)
@@ -526,6 +532,7 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 
 		resp, _, err := s.sendUpstream(a, "POST", targetURL, sendBody, stream)
 		if err != nil {
+			lastStatus, lastBody, lastRetryAfter = 0, nil, ""
 			lastErr = err.Error()
 			lastCrossProto = cross
 			segErr = err.Error()
@@ -541,6 +548,7 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 		if isHTMLResponse(resp) || isHTMLBlock(resp) {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
+			lastStatus, lastBody, lastRetryAfter = 0, nil, ""
 			lastErr = htmlErrorSummary(resp, "")
 			lastCrossProto = cross
 			segErr = lastErr
@@ -560,12 +568,14 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 			s.Routing.MarkKeyError(a.key.ID, fmt.Sprintf("上游 %d", resp.StatusCode))
 			lastCrossProto = cross
 			segErr = upstreamStatusError(resp.StatusCode, lastBody)
+			lastErr = segErr
 			lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
+			lastRetryAfter = ""
 			if resp.StatusCode == http.StatusTooManyRequests {
 				lastRetryAfter = resp.Header.Get("Retry-After") // 透传给客户端正确退避（FR-R10）
 			}
 			resp.Body.Close()
-			s.submitFailureLog(c, a, inbound, model, upstreamModel, resp.StatusCode, upstreamStatusError(resp.StatusCode, lastBody), reqStart)
+			s.submitFailureLog(c, a, inbound, model, upstreamModel, resp.StatusCode, segErr, reqStart)
 			continue
 		}
 		// 5xx → 换组合
@@ -575,12 +585,14 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 			lastCrossProto = cross
 			resp.Body.Close()
 			segErr = upstreamStatusError(resp.StatusCode, lastBody)
+			lastErr = segErr
 			lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
+			lastRetryAfter = ""
 			if resp.StatusCode == http.StatusServiceUnavailable {
 				lastRetryAfter = resp.Header.Get("Retry-After")
 			}
 			s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, fmt.Sprintf("上游 %d", resp.StatusCode))
-			s.submitFailureLog(c, a, inbound, model, upstreamModel, resp.StatusCode, upstreamStatusError(resp.StatusCode, lastBody), reqStart)
+			s.submitFailureLog(c, a, inbound, model, upstreamModel, resp.StatusCode, segErr, reqStart)
 			continue
 		}
 
@@ -599,6 +611,8 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 			promptEst := estimateRequestTokens(inbound, rawBody)
 			u, ttft, total, fate, summary, committed := s.streamResponse(c, a, inbound, resp, reqStart, promptEst, dialect, privSess)
 			if !committed {
+				lastStatus, lastBody, lastRetryAfter = 0, nil, ""
+				lastCrossProto = cross
 				segErr = summary
 				lastErr = summary
 				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
@@ -687,7 +701,8 @@ func (s *Server) buildUpstreamRequest(inbound, channelType string, rawBody []byt
 		}
 		m["model"] = upstreamModel
 		sendBody, _ = json.Marshal(m)
-		return sendBody, httpx.UpstreamEndpoint(a.lineURL, "/messages"), nil, false, nil
+		target := appendAnthropicMessagesQuery(httpx.UpstreamEndpoint(a.lineURL, "/messages"), a.request)
+		return sendBody, target, nil, false, nil
 	}
 	var req convert.AnthropicMessagesRequest
 	if e := json.Unmarshal(rawBody, &req); e != nil {
@@ -697,6 +712,38 @@ func (s *Server) buildUpstreamRequest(inbound, channelType string, rawBody []byt
 	oi.Model = upstreamModel
 	sendBody, _ = json.Marshal(oi)
 	return sendBody, httpx.UpstreamEndpoint(a.lineURL, "/chat/completions"), dr, true, nil
+}
+
+// appendAnthropicMessagesQuery 透传客户端请求 /v1/messages 时携带的查询参数
+// （如 Claude Code 发送的 ?beta=true），跳过潜在凭据查询参数（key/api_key）。
+func appendAnthropicMessagesQuery(targetURL string, req *http.Request) string {
+	if req == nil || req.URL == nil || req.URL.RawQuery == "" {
+		return targetURL
+	}
+	q := req.URL.Query()
+	q.Del("key")
+	q.Del("api_key")
+	encoded := q.Encode()
+	if encoded == "" {
+		return targetURL
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		if strings.Contains(targetURL, "?") {
+			return targetURL + "&" + encoded
+		}
+		return targetURL + "?" + encoded
+	}
+	if u.RawQuery == "" {
+		u.RawQuery = encoded
+	} else {
+		existing := u.Query()
+		for k, vals := range q {
+			existing[k] = vals
+		}
+		u.RawQuery = existing.Encode()
+	}
+	return u.String()
 }
 
 // ensureIncludeUsage 流式请求且未显式拒绝 usage 回传时注入 stream_options.include_usage，

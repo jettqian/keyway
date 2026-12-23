@@ -24,8 +24,14 @@ const (
 	ActionBlock  = "block"  // 命中敏感内容直接拦截（400），绝不发往上游
 )
 
+// currentPolicyVersion 隐私策略配置版本号：
+//   - v1（无 version 字段）：历史默认开启 L1/L2/L3，会剥离标准客户端头并改写 metadata.user_id；
+//   - v2：默认全部关闭以原样透传标准客户端请求（升级时库中旧版策略平滑降级为 v2 默认关闭）。
+const currentPolicyVersion = 2
+
 // Policy 用户级三层隐私保护配置
 type Policy struct {
+	Version  int            `json:"version,omitempty"`
 	Basic    BasicPolicy    `json:"basic"`
 	Enhanced EnhancedPolicy `json:"enhanced"`
 	Content  ContentPolicy  `json:"content"`
@@ -74,24 +80,24 @@ type CustomRule struct {
 	Enabled bool   `json:"enabled"`
 }
 
-// DefaultPolicy 返回开箱即用的默认策略：
-//   - L1 基础保护默认开启（请求头白名单 + 剥离 IP / User-Agent / CF / 设备标识）；
-//   - L2 默认清洗元数据，L3 默认脱敏并在响应中还原。
+// DefaultPolicy 返回默认策略（v2 起默认关闭 L1/L2/L3 拦截与改写，坚持原样透传标准客户端请求；
+// 认证头、真实 IP/反代头、Cookie/Origin/Referer 与 hop-by-hop 硬红线头仍由 FilterHeaders 强制剥离）。
 func DefaultPolicy() Policy {
 	return Policy{
+		Version: currentPolicyVersion,
 		Basic: BasicPolicy{
-			Enabled:         true,
-			HeaderWhitelist: true,
-			StripUserAgent:  true,
+			Enabled:         false,
+			HeaderWhitelist: false,
+			StripUserAgent:  false,
 		},
 		Enhanced: EnhancedPolicy{
-			Enabled:        true,
-			StripMetadata:  true,
+			Enabled:        false,
+			StripMetadata:  false,
 			StripSystemEnv: false,
 			StripImageMeta: false,
 		},
 		Content: ContentPolicy{
-			Enabled:         true,
+			Enabled:         false,
 			Action:          ActionRedact,
 			RestoreResponse: true,
 			Secrets:         true,
@@ -285,6 +291,7 @@ func (e *Engine) GetPolicy(userID int64) Policy {
 
 // SavePolicy 校验并持久化用户的隐私策略，立即刷新内存缓存
 func (e *Engine) SavePolicy(userID int64, p Policy) (Policy, error) {
+	p.Version = currentPolicyVersion
 	if err := p.ValidateAndNormalize(); err != nil {
 		return Policy{}, err
 	}
@@ -321,11 +328,22 @@ func (e *Engine) getCompiled(userID int64) (*compiledPolicy, error) {
 			return nil, err
 		}
 		if strings.TrimSpace(raw) != "" {
-			if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			var stored Policy
+			if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 				return nil, fmt.Errorf("解析用户隐私策略失败: %w", err)
 			}
-			if err := p.ValidateAndNormalize(); err != nil {
-				return nil, err
+			if stored.Version < currentPolicyVersion {
+				// 升级兼容：旧版数据库保存的隐私开关平滑降级为 v2 默认关闭（原样透传），
+				// 并回写库中记录避免后续重复触发迁移。
+				p = DefaultPolicy()
+				if migrated, merr := json.Marshal(p); merr == nil {
+					_ = e.store.SetSetting(policySettingKey(userID), string(migrated))
+				}
+			} else {
+				p = stored
+				if err := p.ValidateAndNormalize(); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}

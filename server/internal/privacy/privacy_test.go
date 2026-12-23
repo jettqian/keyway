@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"keyway/internal/store"
 )
 
 func TestL1HeaderWhitelistProtection(t *testing.T) {
@@ -33,6 +35,9 @@ func TestL1HeaderWhitelistProtection(t *testing.T) {
 	src.Set("X-Custom-Allowed", "ok")
 
 	p := DefaultPolicy()
+	p.Basic.Enabled = true
+	p.Basic.HeaderWhitelist = true
+	p.Basic.StripUserAgent = true
 	p.Basic.ExtraAllowedHeaders = []string{"x-custom-allowed", "x-forwarded-for", "cookie"} // 硬红线头即使加白名单也必须拒绝
 	if _, err := eng.SavePolicy(1, p); err != nil {
 		t.Fatal(err)
@@ -404,4 +409,84 @@ func buildTestPNGWithText(keyword, value string) []byte {
 	writeChunk(&b, "IDAT", []byte{0x01, 0x02, 0x03})
 	writeChunk(&b, "IEND", nil)
 	return b.Bytes()
+}
+
+// TestDefaultPolicyPassthroughAndLegacyMigration 验证 v2 默认原样透传策略，
+// 以及数据库中历史保存的旧版（无 version 字段）隐私开关升级后平滑失效。
+func TestDefaultPolicyPassthroughAndLegacyMigration(t *testing.T) {
+	st, err := store.Open(store.Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 模拟升级前库中保存的旧版全开隐私配置（无 version 字段）
+	legacy := `{"basic":{"enabled":true,"headerWhitelist":true,"stripUserAgent":true},"enhanced":{"enabled":true,"stripMetadata":true,"preservePromptCacheKey":false,"stripSystemEnv":true,"stripImageMeta":true},"content":{"enabled":true,"action":"redact","restoreResponse":true,"secrets":true,"paths":true,"emails":true,"gitSsh":true,"hostIdent":true,"internalDomains":true,"pii":true,"publicIp":false}}`
+	if err := st.SetSetting(policySettingKey(42), legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(st, "test-secret-key-32-bytes-minimum")
+	p := eng.GetPolicy(42)
+	if p.Version != currentPolicyVersion || p.Basic.Enabled || p.Basic.HeaderWhitelist || p.Basic.StripUserAgent ||
+		p.Enhanced.Enabled || p.Enhanced.StripMetadata || p.Content.Enabled {
+		t.Fatalf("旧版隐私策略应平滑降级为 v2 默认关闭: %+v", p)
+	}
+
+	// 验证请求头：保留 Claude Code 标准客户端头，仍强制剥离认证/IP/Cookie 等硬红线头
+	src := http.Header{}
+	src.Set("User-Agent", "claude-cli/2.1.346 (external, cli)")
+	src.Set("X-Stainless-Lang", "js")
+	src.Set("X-Stainless-OS", "Linux")
+	src.Set("X-App", "cli")
+	src.Set("anthropic-version", "2023-06-01")
+	src.Set("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14")
+	src.Set("Authorization", "Bearer kw-secret")
+	src.Set("x-api-key", "kw-secret")
+	src.Set("X-Forwarded-For", "1.2.3.4")
+	src.Set("CF-Connecting-IP", "1.2.3.4")
+	src.Set("Cookie", "keyway_session=secret")
+
+	dst := http.Header{}
+	eng.FilterHeaders(42, dst, src)
+	for k, want := range map[string]string{
+		"User-Agent":        "claude-cli/2.1.346 (external, cli)",
+		"X-Stainless-Lang":  "js",
+		"X-Stainless-OS":    "Linux",
+		"X-App":             "cli",
+		"anthropic-version": "2023-06-01",
+		"anthropic-beta":    "claude-code-20250219,interleaved-thinking-2025-05-14",
+	} {
+		if got := dst.Get(k); got != want {
+			t.Errorf("默认透传应保留标准客户端头 %s=%q，实际 %q", k, want, got)
+		}
+	}
+	for _, h := range []string{"Authorization", "x-api-key", "X-Forwarded-For", "CF-Connecting-IP", "Cookie"} {
+		if v := dst.Get(h); v != "" {
+			t.Errorf("硬红线头 %s 必须剥离，实际=%q", h, v)
+		}
+	}
+
+	// 验证请求体：metadata.user_id 与正文原样透传不改写
+	rawBody := []byte(`{"model":"claude-opus-4-6","metadata":{"user_id":"user_aaa_account_bbb_session_ccc"},"messages":[{"role":"user","content":"hi"}]}`)
+	res, err := eng.ProcessRequestBody(42, "anthropic", "claude-opus-4-6", rawBody, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Modified || res.Blocked || !bytes.Equal(res.Body, rawBody) || res.Session != nil {
+		t.Fatalf("默认透传不应改写请求体: modified=%v blocked=%v body=%s", res.Modified, res.Blocked, res.Body)
+	}
+
+	// 验证升级后用户显式重新保存策略时（写入 v2）可正常生效并持久化
+	optIn := DefaultPolicy()
+	optIn.Enhanced.Enabled = true
+	optIn.Enhanced.StripMetadata = true
+	if _, err := eng.SavePolicy(42, optIn); err != nil {
+		t.Fatal(err)
+	}
+	eng2 := NewEngine(st, "test-secret-key-32-bytes-minimum")
+	reloaded := eng2.GetPolicy(42)
+	if reloaded.Version != currentPolicyVersion || !reloaded.Enhanced.Enabled || !reloaded.Enhanced.StripMetadata {
+		t.Fatalf("升级后显式保存的 v2 策略应持久化生效: %+v", reloaded)
+	}
 }

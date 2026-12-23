@@ -47,20 +47,20 @@ import { useI18n } from '../i18n'
 
 const DEFAULT_POLICY: PrivacyPolicy = {
   basic: {
-    enabled: true,
-    headerWhitelist: true,
-    stripUserAgent: true,
+    enabled: false,
+    headerWhitelist: false,
+    stripUserAgent: false,
     extraAllowedHeaders: [],
   },
   enhanced: {
-    enabled: true,
-    stripMetadata: true,
+    enabled: false,
+    stripMetadata: false,
     preservePromptCacheKey: false,
     stripSystemEnv: false,
     stripImageMeta: false,
   },
   content: {
-    enabled: true,
+    enabled: false,
     action: 'redact',
     restoreResponse: true,
     secrets: true,

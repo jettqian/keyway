@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -523,5 +525,198 @@ func TestE2E流内错误事件中途计熔断(t *testing.T) {
 	}
 	if !strings.Contains(rows[0].LastError, "流内错误事件") {
 		t.Fatalf("熔断行应记录流内错误摘要，实际: %q", rows[0].LastError)
+	}
+}
+
+// TestE2EAnthropicMessagesPassthroughBetaAndClaudeHeaders 验证 /v1/messages?beta=true
+// 透传查询参数、标准 Claude Code 头（User-Agent/X-Stainless-*/x-app/anthropic-beta）
+// 与 metadata.user_id，且即使旧 DB 存有旧版隐私全开策略也能平滑失效不干扰透传。
+func TestE2EAnthropicMessagesPassthroughBetaAndClaudeHeaders(t *testing.T) {
+	var mu sync.Mutex
+	var gotQuery string
+	var gotHeaders http.Header
+	var gotBody string
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotQuery = r.URL.RawQuery
+		gotHeaders = r.Header.Clone()
+		gotBody = string(raw)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_ok","type":"message","role":"assistant","model":"claude-opus-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}`))
+	}))
+	defer up.Close()
+
+	c, defaultUp := setupApp(t)
+	defer defaultUp.Close()
+
+	if w := c.do("POST", "/api/auth/register", map[string]any{"username": "cc-pass", "password": "password123"}, false); w.Code != 200 {
+		t.Fatalf("注册失败: %d %s", w.Code, w.Body.String())
+	}
+	var u store.User
+	if err := c.store.DB().Where("username = ?", "cc-pass").First(&u).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 注入升级前旧版全开隐私配置（无 version 字段）
+	legacy := `{"basic":{"enabled":true,"headerWhitelist":true,"stripUserAgent":true},"enhanced":{"enabled":true,"stripMetadata":true,"stripSystemEnv":true,"stripImageMeta":true},"content":{"enabled":true,"action":"redact","restoreResponse":true,"secrets":true,"paths":true}}`
+	if err := c.store.SetSetting(fmt.Sprintf("privacy_policy_u%d", u.ID), legacy); err != nil {
+		t.Fatal(err)
+	}
+
+	kw := c.do("POST", "/api/keys", map[string]any{"name": "an-k", "value": "sk-upstream"}, true)
+	var kResp struct{ Key struct{ ID int64 } }
+	_ = json.Unmarshal(kw.Body.Bytes(), &kResp)
+	if cw := c.do("POST", "/api/channels", map[string]any{
+		"name": "an-pass", "type": "anthropic", "baseUrls": []string{up.URL},
+		"keyIds": []int64{kResp.Key.ID}, "models": []string{"claude-opus-4-6"}, "enabled": true,
+	}, true); cw.Code != 200 {
+		t.Fatalf("建渠道失败: %d %s", cw.Code, cw.Body.String())
+	}
+	tw := c.do("POST", "/api/tokens", map[string]any{"name": "tok"}, true)
+	var tResp struct{ Plaintext string }
+	_ = json.Unmarshal(tw.Body.Bytes(), &tResp)
+
+	reqJSON, _ := json.Marshal(map[string]any{
+		"model":      "claude-opus-4-6",
+		"max_tokens": 64,
+		"metadata":   map[string]any{"user_id": "user_aaa_account_bbb_session_ccc"},
+		"messages":   []map[string]any{{"role": "user", "content": "hello"}},
+	})
+	req := httptest.NewRequest("POST", "/v1/messages?beta=true", bytes.NewReader(reqJSON))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-api-key", tResp.Plaintext)
+	req.Header.Set("User-Agent", "claude-cli/2.1.346 (external, cli)")
+	req.Header.Set("X-Stainless-OS", "Linux")
+	req.Header.Set("X-Stainless-Runtime", "node")
+	req.Header.Set("x-app", "cli")
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14")
+	req.Header.Set("X-Forwarded-For", "198.51.100.7")
+	req.Header.Set("Cookie", "keyway_session=must-not-leak")
+
+	w := httptest.NewRecorder()
+	c.e.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("转发失败: %d %s", w.Code, w.Body.String())
+	}
+
+	mu.Lock()
+	q, h, body := gotQuery, gotHeaders, gotBody
+	mu.Unlock()
+
+	if q != "beta=true" {
+		t.Fatalf("应透传 ?beta=true 查询参数，实际 RawQuery=%q", q)
+	}
+	for k, want := range map[string]string{
+		"User-Agent":          "claude-cli/2.1.346 (external, cli)",
+		"X-Stainless-OS":      "Linux",
+		"X-Stainless-Runtime": "node",
+		"X-App":               "cli",
+		"anthropic-version":   "2023-06-01",
+		"anthropic-beta":      "claude-code-20250219,interleaved-thinking-2025-05-14",
+	} {
+		if got := h.Get(k); got != want {
+			t.Errorf("标准客户端头 %s 应原样透传 %q，实际 %q", k, want, got)
+		}
+	}
+	for _, forbidden := range []string{"X-Forwarded-For", "Cookie"} {
+		if v := h.Get(forbidden); v != "" {
+			t.Errorf("硬禁止头 %s 仍应剥离，实际=%q", forbidden, v)
+		}
+	}
+	if !strings.Contains(body, "user_aaa_account_bbb_session_ccc") {
+		t.Fatalf("metadata.user_id 应原样透传不被改写，实际 body=%s", body)
+	}
+}
+
+// TestE2EFailoverClearsStaleLastStatusAndBody 回归：渠道 1 返回 403/429 后切换到渠道 2，
+// 若渠道 2 发生网络失败、HTML 拦截或流式首帧错误，必须清空渠道 1 的 lastStatus/lastBody/
+// lastRetryAfter，绝不能把渠道 1 的错误体套上渠道 2 的 [keyway·ch2·...] 来源标注。
+func TestE2EFailoverClearsStaleLastStatusAndBody(t *testing.T) {
+	// 渠道 1：返回 403 + 明确错误文案
+	ch1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"permission_error","message":"ch1 client blocked"}}`))
+	}))
+	defer ch1.Close()
+
+	// 渠道 2：返回 HTML 边缘拦截页（触发 isHTMLBlock，非 HTTP JSON 透传分支）
+	ch2HTML := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<html><body>Cloudflare Challenge</body></html>`))
+	}))
+	defer ch2HTML.Close()
+
+	c, defaultUp := setupApp(t)
+	defer defaultUp.Close()
+	if w := c.do("POST", "/api/auth/register", map[string]any{"username": "fo-stale", "password": "password123"}, false); w.Code != 200 {
+		t.Fatalf("注册失败: %d %s", w.Code, w.Body.String())
+	}
+	setupFailover(t, c, []string{ch1.URL, ch2HTML.URL}, "gpt-stale")
+
+	// 1. chat 管线（relay）：渠道 1 403 → 渠道 2 HTML 拦截 → 应返回 502 + fo-1 来源，而非 403 + ch1 文案
+	w1 := c.do("POST", "/v1/chat/completions", map[string]any{
+		"model": "gpt-stale", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+	}, false)
+	if w1.Code != http.StatusBadGateway {
+		t.Fatalf("chat 渠道2 HTML 失败应返回 502（不得复用渠道1 403），实际 %d %s", w1.Code, w1.Body.String())
+	}
+	if strings.Contains(w1.Body.String(), "ch1 client blocked") {
+		t.Fatalf("chat 错误体不应残留渠道1 的 403 内容: %s", w1.Body.String())
+	}
+	if !strings.Contains(w1.Body.String(), "[keyway·fo-1·") {
+		t.Fatalf("chat 错误体应标注实际最后失败渠道 fo-1，实际: %s", w1.Body.String())
+	}
+
+	// 2. responses 管线：同场景不得残留渠道 1 的 403 错误体
+	w2 := c.do("POST", "/v1/responses", map[string]any{
+		"model": "gpt-stale", "input": "hi",
+	}, false)
+	if w2.Code != http.StatusBadGateway {
+		t.Fatalf("responses 渠道2 HTML 失败应返回 502，实际 %d %s", w2.Code, w2.Body.String())
+	}
+	if strings.Contains(w2.Body.String(), "ch1 client blocked") {
+		t.Fatalf("responses 错误体不应残留渠道1 的 403 内容: %s", w2.Body.String())
+	}
+	if !strings.Contains(w2.Body.String(), "[keyway·fo-1·") {
+		t.Fatalf("responses 错误体应标注实际最后失败渠道 fo-1，实际: %s", w2.Body.String())
+	}
+
+	// 3. 429(Retry-After: 120) → 502(无 Retry-After)：不得残留渠道 1 的 Retry-After 头
+	ch429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer ch429.Close()
+	ch502 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":{"message":"ch2 bad gateway"}}`))
+	}))
+	defer ch502.Close()
+
+	c2, defaultUp2 := setupApp(t)
+	defer defaultUp2.Close()
+	if w := c2.do("POST", "/api/auth/register", map[string]any{"username": "fo-ra", "password": "password123"}, false); w.Code != 200 {
+		t.Fatalf("注册失败: %d %s", w.Code, w.Body.String())
+	}
+	setupFailover(t, c2, []string{ch429.URL, ch502.URL}, "gpt-ra")
+	w3 := c2.do("POST", "/v1/chat/completions", map[string]any{
+		"model": "gpt-ra", "messages": []map[string]any{{"role": "user", "content": "hi"}},
+	}, false)
+	if w3.Code != http.StatusBadGateway {
+		t.Fatalf("应返回渠道2 的 502，实际 %d %s", w3.Code, w3.Body.String())
+	}
+	if ra := w3.Header().Get("Retry-After"); ra != "" {
+		t.Fatalf("渠道2 502 无 Retry-After，不应残留渠道1 的 Retry-After=%q", ra)
+	}
+	if !strings.Contains(w3.Body.String(), "[keyway·fo-1·") || !strings.Contains(w3.Body.String(), "ch2 bad gateway") {
+		t.Fatalf("应返回渠道2 的标注错误，实际: %s", w3.Body.String())
 	}
 }

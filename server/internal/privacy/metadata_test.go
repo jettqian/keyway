@@ -9,6 +9,7 @@ import (
 func TestMetadataIdentity(t *testing.T) {
 	p := DefaultPolicy()
 	p.Enhanced.Enabled = true
+	p.Enhanced.StripMetadata = true
 	raw := `{"user":"alice","safety_identifier":"alice","prompt_cache_key":"project-alice","session_id":"s1","device_id":"mac-001","metadata":{"user_id":"alice","account_id":"a1","session_id":"s1","hostname":"localbox","username":"alice","machine_id":"m1","installation_id":"i1","custom":"keep"},"previous_response_id":"resp_123","messages":[{"tool_call_id":"tool_1","content":"ok"}]}`
 	process := func(secret string, id int64, body string) map[string]any {
 		t.Helper()
@@ -91,6 +92,7 @@ func TestMetadataAndContentRules(t *testing.T) {
 	e := NewEngine(nil, "test")
 	p := DefaultPolicy()
 	p.Enhanced.Enabled = true
+	p.Enhanced.StripMetadata = true
 	raw := `{"safety_identifier":"alice","prompt_cache_key":"private-project","metadata":{"user_id":"alice","session_id":"","device_id":{},"username":"alice"}}`
 	preview, err := e.TestPreview(7, p, raw, true)
 	if err != nil {

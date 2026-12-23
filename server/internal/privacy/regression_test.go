@@ -12,6 +12,7 @@ func TestPrivacyNumberRoundTrip(t *testing.T) {
 	e := NewEngine(nil, "test")
 	p := DefaultPolicy()
 	p.Enhanced.Enabled = true
+	p.Enhanced.StripMetadata = true
 	p.Content.Enabled = true
 	if _, err := e.SavePolicy(1, p); err != nil {
 		t.Fatal(err)
@@ -94,20 +95,36 @@ func TestIndependentFinish(t *testing.T) {
 func TestDefaultPrivacyAndOptOut(t *testing.T) {
 	e := NewEngine(nil, "test")
 	raw := []byte(`{"metadata":{"user_id":"member-001"},"prompt_cache_key":"project-a","input":"read /home/alice/code"}`)
+	// v2 默认关闭三层拦截与改写，原样透传标准客户端请求
 	res, err := e.ProcessRequestBody(1, "openai", "test", raw, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.MetadataPseudonymized) != 2 || bytes.Contains(res.Body, []byte("member-001")) || bytes.Contains(res.Body, []byte("project-a")) {
-		t.Errorf("默认策略应替换用户标识和缓存键: %s", res.Body)
+	if res.Modified || res.Blocked || !bytes.Equal(res.Body, raw) || res.Session != nil {
+		t.Fatalf("默认策略应原样透传不改写: modified=%v body=%s", res.Modified, res.Body)
 	}
-	if res.Blocked || res.Action != ActionRedact || bytes.Contains(res.Body, []byte("/home/alice")) || !bytes.Contains(res.Body, []byte("{{HOME_PATH_")) {
-		t.Errorf("默认策略应脱敏并允许转发: %s", res.Body)
-	}
-	if res.Session == nil || !bytes.Contains(res.Session.RestoreBody(res.Body, "application/json"), []byte("/home/alice/code")) {
-		t.Error("默认策略未还原响应")
-	}
+	// 显式开启 L2+L3 后按规则替换、脱敏并还原响应
 	p := e.GetPolicy(1)
+	p.Enhanced.Enabled = true
+	p.Enhanced.StripMetadata = true
+	p.Content.Enabled = true
+	if _, err := e.SavePolicy(1, p); err != nil {
+		t.Fatal(err)
+	}
+	redacted, err := e.ProcessRequestBody(1, "openai", "test", raw, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(redacted.MetadataPseudonymized) != 2 || bytes.Contains(redacted.Body, []byte("member-001")) || bytes.Contains(redacted.Body, []byte("project-a")) {
+		t.Errorf("显式开启 L2 应替换用户标识和缓存键: %s", redacted.Body)
+	}
+	if redacted.Blocked || redacted.Action != ActionRedact || bytes.Contains(redacted.Body, []byte("/home/alice")) || !bytes.Contains(redacted.Body, []byte("{{HOME_PATH_")) {
+		t.Errorf("显式开启 L3 应脱敏并允许转发: %s", redacted.Body)
+	}
+	if redacted.Session == nil || !bytes.Contains(redacted.Session.RestoreBody(redacted.Body, "application/json"), []byte("/home/alice/code")) {
+		t.Error("显式开启 L3 未还原响应")
+	}
+	// 再次关闭后恢复原样透传
 	p.Enhanced.Enabled = false
 	p.Content.Enabled = false
 	if _, err := e.SavePolicy(1, p); err != nil {

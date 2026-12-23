@@ -145,3 +145,50 @@ func TestTruncateUserAgent(t *testing.T) {
 		t.Fatalf("空 UA 应保持空串，实际 %q", got)
 	}
 }
+
+// TestAppendAnthropicMessagesQuery 验证 /v1/messages 查询参数透传（如 ?beta=true）与凭据参数剔除
+func TestAppendAnthropicMessagesQuery(t *testing.T) {
+	cases := []struct {
+		name      string
+		target    string
+		reqURL    string
+		wantQuery string
+	}{
+		{
+			name:      "透传beta=true",
+			target:    "https://api.example.com/v1/messages",
+			reqURL:    "http://localhost/v1/messages?beta=true",
+			wantQuery: "https://api.example.com/v1/messages?beta=true",
+		},
+		{
+			name:      "无查询参数保持原样",
+			target:    "https://api.example.com/v1/messages",
+			reqURL:    "http://localhost/v1/messages",
+			wantQuery: "https://api.example.com/v1/messages",
+		},
+		{
+			name:      "剔除敏感凭据参数保留beta",
+			target:    "https://api.example.com/v1/messages",
+			reqURL:    "http://localhost/v1/messages?beta=true&key=kw-secret&api_key=kw-secret2",
+			wantQuery: "https://api.example.com/v1/messages?beta=true",
+		},
+		{
+			name:      "目标URL已有查询参数时合并",
+			target:    "https://api.example.com/v1/messages?foo=bar",
+			reqURL:    "http://localhost/v1/messages?beta=true",
+			wantQuery: "https://api.example.com/v1/messages?beta=true&foo=bar",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, tc.reqURL, nil)
+			got := appendAnthropicMessagesQuery(tc.target, req)
+			if got != tc.wantQuery {
+				t.Fatalf("got %q want %q", got, tc.wantQuery)
+			}
+		})
+	}
+	if got := appendAnthropicMessagesQuery("https://api.example.com/v1/messages", nil); got != "https://api.example.com/v1/messages" {
+		t.Fatalf("nil request 应返回原 URL，实际 %q", got)
+	}
+}

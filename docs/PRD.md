@@ -1,12 +1,23 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.94
+- 版本：v1.5.95
 - 日期：2026-12-23
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.95 **标准客户端原样透传与错误切换修复**：
+>   ① **默认关闭隐私拦截与改写**：`DefaultPolicy` 及控制台「恢复默认」同步改为默认关闭 L1（请求头白名单与
+>   `User-Agent` 剥离）、L2（`metadata.user_id` 改写、System 环境与图片元数据清洗）和 L3（内容脱敏），
+>   完整原样透传标准 Claude Code / Codex 客户端的 `User-Agent`、`X-Stainless-*`、`x-app`、`anthropic-beta`
+>   及 `metadata.user_id` 等字段，消除上游因缺失标准客户端特征返回的 403；认证头、真实 IP/反代头、`Cookie`、
+>   `Origin`、`Referer` 与 hop-by-hop 硬红线头仍强制剥离；隐私策略引入版本号（v2），升级时数据库中旧版保存的
+>   隐私开关平滑降级关闭，避免升级后旧策略继续拦截标准客户端；
+>   ② **`/v1/messages` 透传查询参数**：Anthropic 同协议转发保留客户端查询参数（如 Claude Code 的 `?beta=true`），
+>   仅跳过潜在凭据参数（`key`/`api_key`）；
+>   ③ **失败切换错误状态防张冠李戴**：多渠道切换进入网络失败、HTML 拦截或流式首帧失败分支时，清空上一渠道残留的
+>   `lastStatus` / `lastBody` / `lastRetryAfter`，避免把前序渠道的错误体套上末次渠道的 `[keyway·渠道·线路]` 标注。
 > - v1.5.94 日志新增**调用来源溯源**（FR-L1 扩充、A37）：每条请求日志落库
 >   `client_ip`（入站来源 IP，优先可信反代头 X-Forwarded-For / X-Real-IP，无反代头回退
 >   RemoteAddr）与 `user_agent`（入站 User-Agent，在出站隐私头清洗之前快照采集，超长截断
