@@ -1,6 +1,8 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.88（对应 PRD v1.5.92）。删除渠道与清理同用户令牌的 `channel_id`、`channel_ids_json`、
+- 版本：v1.89（对应 PRD v1.5.93）。新增公开只读模型汇总（§11.4），从同一数据库快照
+  聚合价目、费用和渠道健康状态，按固定字段返回模型与 CLI 家族可用性。
+  前版 v1.88（对应 PRD v1.5.92）。删除渠道与清理同用户令牌的 `channel_id`、`channel_ids_json`、
   `channel_order_json` 在同一事务中执行，保留 `restricted`。前端按当前渠道列表过滤历史引用后
   生成摘要和面板配置，保存时仍由后端校验归属。
   前版 v1.87（对应 PRD v1.5.91）。后端 `DefaultPolicy` 和控制台 `DEFAULT_POLICY` 同步启用
@@ -481,7 +483,7 @@
   v1.15：令牌渠道顺序与启用集合分离；v1.14：统计页名称化/补算/时间窗/最近流量；
   v1.13：限定渠道面板交互优化；
   历史变更见文档各节与 PRD 变更记录）
-- 日期：2026-12-17
+- 日期：2026-12-23
 - 关联文档：docs/PRD.md
 - 本文档解决：架构、技术选型、数据模型落地、核心机制设计、协议转换决策表（PRD 开放
   问题 Q4）、API 设计、部署、测试与实施计划
@@ -1747,6 +1749,34 @@ blob 下载（GET 免 CSRF）；导入页签 = 合并语义说明 + Upload.Dragg
 （`beforeUpload` 读文本返回 false，本地 JSON.parse 预校验 + BOM 剥离）+ 结果
 **分类表格**（密钥/渠道/令牌 × 新建/复用/草稿/跳过，不适用显示 —）与
 warnings 清单 + 「刷新页面查看」。
+
+### 11.4 公开模型汇总（FR-PUB1）
+
+`GET /api/public/models-summary?days=14` 在根路由与 `/healthz` 一起注册，绕开会话与令牌
+中间件。只注册 GET。省略 `days` 默认 14，单个十进制整数须在 1～90 内，否则返回 400。
+`internal/summary.Query` 沿用请求上下文，在同一个只执行 SELECT 的事务中读取快照。
+不调用探测器、熔断认领或远端同步。失败只返回固定错误消息，成功响应带 `Cache-Control: no-store`。
+
+| JSON 字段 | 口径 |
+|---|---|
+| `usd_cny_rate`、`usd_cny_rate_updated_at` | 仅取 settings 同名键。汇率缺失或无效时此接口回退 7.0，不改变计费配置。更新时间仅接受 RFC3339，缺省为空串。 |
+| `window_days`、`generated_at` | 用量天数、生成时刻（Unix 秒），时间范围含两端，排除未来日志。 |
+| `models[].model` | 启用目录、启用渠道的 models_json、窗口内 logs.model 三者并集，按名称升序。 |
+| `pricing_model`、`currency`、`price_source` | 先查启用目录关联价目，再查模型本名。各自依次尝试完整名、去掉提供方前缀的裸名、同裸名的 provider/model。多个后缀命中时按完整名字典序取首项。返回命中价目名，未命中保留安全的目录关联名或空串。币种仅接受 USD，来源限 manual、import、LiteLLM、models.dev。 |
+| `in_usd_1m`、`cached_usd_1m`、`out_usd_1m`、`in_cny_1m`、`out_cny_1m` | 每百万 token 价，缓存读返回价目原值，缺失单价为 null。输入和输出乘当前汇率，用 SQLite ROUND 保留两位小数。 |
+| `req_count`、`ok_count`、`cost_usd`、`avg_ttft_ms` | 按上游尝试计数。2xx/3xx 且无错误摘要才算成功。输入和输出费用按日志快照相加，缺失计零，总额四舍五入至四位小数。成功尝试的非空 ttft_ms 取均值，无样本为 null。 |
+| `channels_total`、`channels_healthy`、`available`、`unavail_reason` | 按启用渠道去重计数，健康数大于 0 即可用，可用时原因为空串。 |
+| `agent_channels` | 按模型裸名匹配 claude（claude-*）、opencode（deepseek-*、glm-*、kimi-*）、agy（gemini-4-*）。每项含 available、healthy_models（按名称升序，空数组代表无可用模型）、reason。 |
+
+健康判断独立于用量窗口。按渠道和入站模型对最近 7 天日志分组，按 created_at、id 倒序取最近
+三次尝试。冷却中的组合一律为 `breaker_open`。其余组合有成功且晚于熔断开始即判健康，
+容忍偶发失败。持续失败按最新状态码和摘要分类。半开待试探时不得凭其他模型的成功恢复。
+没有组合日志和熔断记录时，才用渠道 last_ok_at 在 7 天内且 last_error 为空作为健康依据。
+
+多个不可用原因按 `insufficient_balance`（402 或余额不足）、`upstream_unreachable`（断连、
+超时或 502～504）、`breaker_open`、`no_recent_success`、`no_enabled_channel` 的顺序取首个命中项。
+模型和价目名只接受受限字符的标识，允许提供方前缀和数字版本号，过滤地址和疑似凭据。
+公开结构不嵌入持久化实体，原始错误只参与分类，不查询用户、令牌、密钥或代理表。
 
 ## 12. 配置项（环境变量）
 
