@@ -170,7 +170,7 @@ func compilePolicy(p Policy) (*compiledPolicy, error) {
 	}
 	for _, h := range p.Basic.ExtraAllowedHeaders {
 		lower := strings.ToLower(strings.TrimSpace(h))
-		if lower != "" && !isHardForbiddenHeader(lower) {
+		if lower != "" && !IsHardForbiddenHeader(lower) {
 			cp.extraHeaders[lower] = true
 		}
 	}

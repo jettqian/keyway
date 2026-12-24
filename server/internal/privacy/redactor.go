@@ -22,8 +22,16 @@ const (
 	vaultEntryTTL          = 24 * time.Hour
 )
 
-// ErrBlocked 内容保护策略设为 block 且命中敏感信息时返回
+// ErrBlocked 内容保护策略设为 block 且命中敏感信息时的统一阻断错误锚点：
+// privacy 引擎单点完成 Fail-Closed 决策，relay 侧凭 errors.Is(err, ErrBlocked)
+// 翻译 400，其余隐私错误一律 503，不再二次判定 Blocked 状态。
 var ErrBlocked = errors.New("请求命中隐私保护规则，已被拦截")
+
+// BlockError 显式阻断错误：Reason 为可直接回显给客户端的拦截原因
+type BlockError struct{ Reason string }
+
+func (e *BlockError) Error() string { return e.Reason }
+func (e *BlockError) Unwrap() error { return ErrBlocked }
 
 // placeholderRe 占位符格式：{{CATEGORY_xxxxxxxx}}（8 位十六进制 HMAC 摘要）
 var placeholderRe = regexp.MustCompile(`\{\{[A-Z0-9_]{2,24}_[0-9a-f]{8}\}\}`)
@@ -248,7 +256,9 @@ func (s *Session) lookup(placeholder string) (string, bool) {
 }
 
 // ProcessRequestBody 按用户已保存的隐私策略对请求 JSON 执行 L2 增强保护 + L3 内容保护。
-// 开启隐私保护却发生解析/编译异常时按 Fail-Closed 原则返回 error（上层应返回 503，绝不放行未脱敏明文）。
+// Fail-Closed 单点决策：策略解析/编译异常或 body 非法时返回 error（上层应返回 503，
+// 绝不放行未脱敏明文）；block 命中时返回 BlockError（errors.Is(err, ErrBlocked) 判定，
+// 上层应返回 400）。默认 v2 全关闭态原样透传，不触发任何错误。
 func (e *Engine) ProcessRequestBody(userID int64, protocol, model string, rawBody []byte, headersStripped int) (*ProcessResult, error) {
 	cp, err := e.getCompiled(userID)
 	if err != nil {
@@ -270,6 +280,10 @@ func (e *Engine) ProcessRequestBody(userID int64, protocol, model string, rawBod
 		TotalMatches:      res.TotalMatches,
 		Matches:           res.Matches,
 	})
+	if res.Blocked {
+		// Fail-Closed 单点决策：block 命中统一转为阻断错误，relay 仅按错误类型翻译状态码
+		return res, &BlockError{Reason: res.BlockReason}
+	}
 	return res, nil
 }
 

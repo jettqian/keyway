@@ -1,6 +1,8 @@
 package privacy
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 )
@@ -15,8 +17,10 @@ var baseWhitelistHeaders = map[string]bool{
 	"anthropic-beta":    true,
 }
 
-// isHardForbiddenHeader 无论白名单还是黑名单模式、哪怕用户配了 extraAllowedHeaders 也绝不放行的硬红线头
-func isHardForbiddenHeader(lower string) bool {
+// IsHardForbiddenHeader 请求头硬红线的唯一权威定义：无论白名单还是黑名单模式、
+// 哪怕用户配了 extraAllowedHeaders 也绝不放行。relay 侧默认清洗（copyForwardHeaders）
+// 与本包 L1 白名单共同消费同一份名单，杜绝双份维护漂移。
+func IsHardForbiddenHeader(lower string) bool {
 	switch lower {
 	case "authorization", "x-api-key", "x-goog-api-key", "host", "content-length", "accept-encoding":
 		return true
@@ -60,13 +64,18 @@ func isDeviceFingerprintHeader(lower string) bool {
 // FilterHeaders 执行 L1 基础保护：把允许透传的请求头写入 dst，返回被剥离的头数量。
 //   - 当 Basic.Enabled && Basic.HeaderWhitelist：仅放行 baseWhitelistHeaders ∪ extraHeaders；
 //   - 当 Basic.StripUserAgent：不透传客户端原 User-Agent，并显式写入空值阻止 Go net/http 附带默认 "Go-http-client/1.1" 或可设中性头；
-//   - 任何模式下均强制拦截 isHardForbiddenHeader 与 Connection 动态 hop-by-hop 头。
-func (e *Engine) FilterHeaders(userID int64, dst, src http.Header) (stripped int) {
+//   - 任何模式下均强制拦截 IsHardForbiddenHeader 与 Connection 动态 hop-by-hop 头；
+//   - 策略加载/编译失败时按 Fail-Closed 原则返回 error（上层应返回 503，绝不放行未过滤头）；
+//     默认 v2 关闭态（含未配置策略的用户）正常编译，不会触发该错误，保持 100% 透传。
+func (e *Engine) FilterHeaders(userID int64, dst, src http.Header) (stripped int, err error) {
 	cp, err := e.getCompiled(userID)
-	if err != nil || cp == nil {
-		cp, _ = compilePolicy(DefaultPolicy())
+	if err != nil {
+		return 0, fmt.Errorf("隐私保护引擎异常: %w", err)
 	}
-	return filterHeadersWithCompiled(cp, dst, src)
+	if cp == nil {
+		return 0, errors.New("隐私保护引擎异常: 策略缺失")
+	}
+	return filterHeadersWithCompiled(cp, dst, src), nil
 }
 
 func filterHeadersWithCompiled(cp *compiledPolicy, dst, src http.Header) (stripped int) {
@@ -77,7 +86,7 @@ func filterHeadersWithCompiled(cp *compiledPolicy, dst, src http.Header) (stripp
 
 	for name, values := range src {
 		lower := strings.ToLower(name)
-		if isHardForbiddenHeader(lower) || (connDrop != nil && connDrop[lower]) {
+		if IsHardForbiddenHeader(lower) || (connDrop != nil && connDrop[lower]) {
 			stripped++
 			continue
 		}

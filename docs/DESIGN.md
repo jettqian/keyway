@@ -1,19 +1,27 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.92。**统一转发编排核心（orchestrator）**：三条代理管线（chat/anthropic/
-  gemini 核心管线、OpenAI Responses、completions/embeddings/images 透传）此前各自
-  维护一份「过滤 → 熔断旁路 → 密钥冷却切换 → 失败分类 → 状态结算」骨架，历次修复
-  只落在其中一两条上、行为持续分叉。现收拢为唯一一处 `relay.runRelay`（
-  `orchestrator.go`）：管线只提供协议 adapter（`relayPipe`：端点/请求体构造与响应
-  写出、流式意图、耗尽文案与是否透传末次上游错误体），失败分类（`failKind`：
-  网络/HTML 拦截/密钥级/5xx/流式首帧前）、末次快照与来源归因（`lastSrc`/
-  `Retry-After`/跨协议标注）、密钥冷却（`keyErrorCooldownFor`）、渠道状态、熔断
-  分段记账与逐次尝试日志统一由编排核心执行。透传管线（completions/embeddings/
-  images）经统一骨架获得此前缺失的密钥级换 key、渠道状态维护与末次来源标注（
-  耗尽仍走固定文案，不透传上游错误体）；编排核心不依赖 `gin.Context`——调用侧
-  身份与溯源经 `relayCall` 快照传递，可脱离 HTTP 表驱动单测（`orchestrator_test.go`
-  ：候选过滤与熔断旁路、密钥级冷却切换、5xx/网络/HTML 切换与过期快照清空、流式
-  首帧前/后切换决策、耗尽归因与日志/熔断记账）。
+- 版本：v1.93。**隐私引擎 Fail-Closed 单点决策与请求头硬红线唯一权威定义（安全收敛）**：
+  ① **Fail-Closed 决策单点化**：`privacy.Engine` 的「策略编译失败 / block 命中」决策收拢为
+  单一口径——L1 `FilterHeaders` 此前在 `getCompiled` 失败时静默回落默认策略并放行（安全
+  缺口），现改为返回阻断错误（签名 `FilterHeaders(userID, dst, src) (stripped, error)`），
+  与 L2/L3 `ProcessRequestBody` 的策略异常拦截一致，relay 侧统一 503 绝不明文放行；
+  L3 block 命中不再由 relay 二次判定 `res.Blocked`，而由 `ProcessRequestBody` 单点返回
+  统一阻断错误（`BlockError`，`errors.Is(err, ErrBlocked)` 判定；`ErrBlocked` 由无引用
+  死符号转为统一阻断锚点），relay `applyPrivacyRequest` 仅按错误类型翻译 400/503。
+  默认 v2 全关闭策略正常编译，标准 Claude Code 请求 100% 原样透传，零影响；
+  ② **请求头硬红线唯一权威定义**：relay `shouldStripForwardHeader`（`copyForwardHeaders`
+  默认清洗）与 privacy `isHardForbiddenHeader`（L1 白名单 / `extraAllowedHeaders` 硬拒绝）
+  双份重复维护漂移风险收敛为唯一导出定义 `privacy.IsHardForbiddenHeader`，relay 默认清洗
+  与 L1 白名单共同消费同一份名单；新增 `privacy/failclosed_test.go` 表驱动单测覆盖策略
+  损坏（非法 JSON/非法 action/非法正则）L1 与 L2/L3 一致 Fail-Closed、默认透传零影响、
+  block 统一阻断错误与硬红线两种模式强制剥离。
+  前版 v1.92（对应 PRD v1.5.97）。**统一转发编排核心（orchestrator）**：三条代理管线
+  （chat/anthropic/gemini 核心管线、OpenAI Responses、completions/embeddings/images 透传）
+  的「过滤 → 熔断旁路 → 密钥冷却切换 → 失败分类 → 状态结算」骨架收拢为唯一一处
+  `relay.runRelay`（`orchestrator.go`），管线只保留协议 adapter（`relayPipe`）与失败分类
+  （`failKind`）；透传管线经统一骨架获得此前缺失的密钥级换 key、渠道状态维护与末次来源
+  标注（耗尽仍走固定文案）；编排核心脱离 `gin.Context`（`relayCall` 快照传递身份与
+  溯源），可表驱动单测（`orchestrator_test.go`）。
   前版 v1.91（对应 PRD v1.5.95）。**标准客户端原样透传与失败切换错误隔离**：
   ① `privacy.Policy` 新增 `version`（`currentPolicyVersion = 2`），`DefaultPolicy` 与前端
   `web/src/pages/Privacy.tsx` `DEFAULT_POLICY` 默认关闭 L1/L2/L3，原样透传标准客户端请求头
@@ -518,7 +526,7 @@
   v1.15：令牌渠道顺序与启用集合分离；v1.14：统计页名称化/补算/时间窗/最近流量；
   v1.13：限定渠道面板交互优化；
   历史变更见文档各节与 PRD 变更记录）
-- 日期：2026-12-23
+- 日期：2026-12-24
 - 关联文档：docs/PRD.md
 - 本文档解决：架构、技术选型、数据模型落地、核心机制设计、协议转换决策表（PRD 开放
   问题 Q4）、API 设计、部署、测试与实施计划

@@ -770,6 +770,8 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 // copyForwardHeaders 保留透明转发所需的普通请求头，剥离认证头、hop-by-hop 头、
 // 反代注入的客户端真实 IP/来源头以及浏览器会话头，避免向 OpenAI/Anthropic 等上游
 // 泄露用户真实 IP、网关部署域名或 keyway_session Cookie。
+// 硬红线名单统一消费 privacy.IsHardForbiddenHeader 唯一权威定义，
+// 与隐私引擎 L1 白名单保持同一份口径。
 func copyForwardHeaders(dst, src http.Header) {
 	// 收集 Connection 头动态声明的 hop-by-hop 字段（RFC 7230 §6.1）
 	var connDrop map[string]bool
@@ -785,41 +787,13 @@ func copyForwardHeaders(dst, src http.Header) {
 	}
 	for name, values := range src {
 		lower := strings.ToLower(name)
-		if shouldStripForwardHeader(lower) || (connDrop != nil && connDrop[lower]) {
+		if privacy.IsHardForbiddenHeader(lower) || (connDrop != nil && connDrop[lower]) {
 			continue
 		}
 		for _, value := range values {
 			dst.Add(name, value)
 		}
 	}
-}
-
-func shouldStripForwardHeader(lower string) bool {
-	switch lower {
-	// 认证与传输基础头
-	case "authorization", "x-api-key", "x-goog-api-key", "host", "content-length", "accept-encoding":
-		return true
-	// RFC 7230 hop-by-hop 头
-	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-		"te", "trailers", "transfer-encoding", "upgrade":
-		return true
-	// 代理/边缘注入的客户端真实 IP、链路与原始 Host 头（防透传用户真实 IP）
-	case "x-forwarded-for", "x-real-ip", "forwarded", "via",
-		"cf-connecting-ip", "true-client-ip", "cf-ipcountry", "cf-ray", "cf-visitor",
-		"x-client-ip", "x-original-forwarded-for", "fastly-client-ip",
-		"x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-forwarded-prefix":
-		return true
-	// 浏览器会话与来源头（防泄露 keyway_session Cookie 与控制台来源）
-	case "cookie", "origin", "referer", "x-keyway-csrf":
-		return true
-	}
-	if strings.HasPrefix(lower, "x-forwarded-") ||
-		strings.HasPrefix(lower, "cf-") ||
-		strings.HasPrefix(lower, "sec-fetch-") ||
-		strings.HasPrefix(lower, "sec-ch-") {
-		return true
-	}
-	return false
 }
 
 // streamResponse 流式回写：跨协议走转换器，同协议逐行透传（flush）；公共代理统计出站字节。
@@ -1126,7 +1100,8 @@ func (s *Server) bodyResponse(c *gin.Context, a attempt, inbound string, resp *h
 }
 
 // applyPrivacyRequest 过滤请求头并执行 L2、L3 保护。
-// 若引擎异常按 Fail-Closed 返回 503；若策略为 block 且命中返回 400；
+// Fail-Closed 决策已单点收拢在 privacy.Engine 内：引擎异常（含策略编译失败）→ 503；
+// block 命中（errors.Is(err, privacy.ErrBlocked)）→ 400。本函数仅翻译状态码。
 // 返回脱敏请求体、响应还原会话与过滤后的转发请求。
 func (s *Server) applyPrivacyRequest(c *gin.Context, inbound, model string, rawBody []byte) ([]byte, *privacy.Session, *http.Request, bool) {
 	if s.Privacy == nil {
@@ -1140,14 +1115,17 @@ func (s *Server) applyPrivacyRequest(c *gin.Context, inbound, model string, rawB
 	// 在路由与重试之前过滤一次，所有尝试共用同一份请求头快照。
 	forward := c.Request.WithContext(c.Request.Context())
 	forward.Header = make(http.Header)
-	stripped := s.Privacy.FilterHeaders(user.ID, forward.Header, c.Request.Header)
-	res, err := s.Privacy.ProcessRequestBody(user.ID, inbound, model, rawBody, stripped)
-	if err != nil {
-		respondProtocolError(c, inbound, http.StatusServiceUnavailable, "隐私保护处理失败，已拦截请求避免明文外泄："+err.Error())
-		return nil, nil, nil, false
+	stripped, err := s.Privacy.FilterHeaders(user.ID, forward.Header, c.Request.Header)
+	var res *privacy.ProcessResult
+	if err == nil {
+		res, err = s.Privacy.ProcessRequestBody(user.ID, inbound, model, rawBody, stripped)
 	}
-	if res.Blocked {
-		respondProtocolError(c, inbound, http.StatusBadRequest, res.BlockReason)
+	if err != nil {
+		status, msg := http.StatusServiceUnavailable, "隐私保护处理失败，已拦截请求避免明文外泄："+err.Error()
+		if errors.Is(err, privacy.ErrBlocked) {
+			status, msg = http.StatusBadRequest, err.Error()
+		}
+		respondProtocolError(c, inbound, status, msg)
 		return nil, nil, nil, false
 	}
 	if res.TotalMatches > 0 || res.MetadataCount() > 0 || res.SystemEnvStripped > 0 || res.ImageMetaStripped > 0 {

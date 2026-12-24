@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -44,7 +45,10 @@ func TestL1HeaderWhitelistProtection(t *testing.T) {
 	}
 
 	dst := http.Header{}
-	stripped := eng.FilterHeaders(1, dst, src)
+	stripped, err := eng.FilterHeaders(1, dst, src)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if stripped == 0 {
 		t.Fatal("应剥离多个敏感/设备指纹头")
 	}
@@ -369,14 +373,18 @@ func TestBlockAndWarnActions(t *testing.T) {
 		t.Fatalf("warn 模式行为异常: blocked=%v matches=%d modified=%v", rWarn.Blocked, rWarn.TotalMatches, rWarn.Modified)
 	}
 
-	// block 模式：拦截请求
+	// block 模式：拦截请求（统一阻断错误，errors.Is 判定）
 	pBlock := DefaultPolicy()
 	pBlock.Content.Enabled = true
 	pBlock.Content.Action = ActionBlock
 	_, _ = eng.SavePolicy(3, pBlock)
 	rBlock, err := eng.ProcessRequestBody(3, "openai", "gpt-5", raw, 0)
-	if err != nil || !rBlock.Blocked || rBlock.BlockReason == "" {
-		t.Fatalf("block 模式应拦截: %+v %v", rBlock, err)
+	if !errors.Is(err, ErrBlocked) {
+		t.Fatalf("block 模式应返回统一阻断错误 ErrBlocked，实际: %v", err)
+	}
+	var be *BlockError
+	if !errors.As(err, &be) || be.Reason == "" || !rBlock.Blocked || rBlock.BlockReason != be.Reason {
+		t.Fatalf("block 模式阻断错误应携带可回显原因: %+v %v", rBlock, err)
 	}
 }
 
@@ -448,7 +456,9 @@ func TestDefaultPolicyPassthroughAndLegacyMigration(t *testing.T) {
 	src.Set("Cookie", "keyway_session=secret")
 
 	dst := http.Header{}
-	eng.FilterHeaders(42, dst, src)
+	if _, err := eng.FilterHeaders(42, dst, src); err != nil {
+		t.Fatal(err)
+	}
 	for k, want := range map[string]string{
 		"User-Agent":        "claude-cli/2.1.346 (external, cli)",
 		"X-Stainless-Lang":  "js",

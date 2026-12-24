@@ -1,12 +1,25 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.97
+- 版本：v1.5.98
 - 日期：2026-12-24
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.98 **隐私 Fail-Closed 单点决策与请求头硬红线唯一权威定义（安全收敛，对默认关闭态零影响）**：
+>   ① **Fail-Closed 决策单点化**：L1 `FilterHeaders` 此前在策略加载/编译失败时静默回落默认
+>   策略并放行（安全缺口，v1.5.88 宣称的「引擎异常按 Fail-Closed 返回 503 绝不明文放行」
+>   仅 L2/L3 成立），现改为与 L2/L3 一致返回阻断错误（relay 统一 503）；L3 block 命中不再由
+>   relay 二次判定 `res.Blocked`，而由 `ProcessRequestBody` 单点返回统一阻断错误（`BlockError`，
+>   `errors.Is(err, ErrBlocked)` 判定），relay 仅按错误类型翻译 400/503；默认 v2 全关闭策略
+>   正常编译，标准 Claude Code 请求 100% 原样透传零影响（block 命中仍 400、引擎异常仍 503，
+>   对客户端可见行为不变）；
+>   ② **请求头硬红线唯一权威定义**：relay `shouldStripForwardHeader`（`copyForwardHeaders`
+>   默认清洗）与 privacy `isHardForbiddenHeader`（L1 白名单）双份重复维护漂移风险收敛为唯一
+>   导出定义 `privacy.IsHardForbiddenHeader`，relay 默认清洗与 L1 白名单（含
+>   `extraAllowedHeaders` 硬拒绝）共同消费同一份名单；新增 `privacy/failclosed_test.go`
+>   表驱动单测（策略损坏 Fail-Closed、默认透传零影响、block 统一阻断、硬红线双模式强制剥离）。
 > - v1.5.97 **统一转发编排核心（纯重构 + 透传管线能力对齐）**：三条代理管线（chat/
 >   anthropic/gemini 核心管线、OpenAI Responses、completions/embeddings/images 透传）
 >   的失败切换/熔断记账骨架收拢为唯一一处 `runRelay`（`relay/orchestrator.go`），
