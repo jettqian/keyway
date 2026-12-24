@@ -1,6 +1,20 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.91（对应 PRD v1.5.95）。**标准客户端原样透传与失败切换错误隔离**：
+- 版本：v1.92。**统一转发编排核心（orchestrator）**：三条代理管线（chat/anthropic/
+  gemini 核心管线、OpenAI Responses、completions/embeddings/images 透传）此前各自
+  维护一份「过滤 → 熔断旁路 → 密钥冷却切换 → 失败分类 → 状态结算」骨架，历次修复
+  只落在其中一两条上、行为持续分叉。现收拢为唯一一处 `relay.runRelay`（
+  `orchestrator.go`）：管线只提供协议 adapter（`relayPipe`：端点/请求体构造与响应
+  写出、流式意图、耗尽文案与是否透传末次上游错误体），失败分类（`failKind`：
+  网络/HTML 拦截/密钥级/5xx/流式首帧前）、末次快照与来源归因（`lastSrc`/
+  `Retry-After`/跨协议标注）、密钥冷却（`keyErrorCooldownFor`）、渠道状态、熔断
+  分段记账与逐次尝试日志统一由编排核心执行。透传管线（completions/embeddings/
+  images）经统一骨架获得此前缺失的密钥级换 key、渠道状态维护与末次来源标注（
+  耗尽仍走固定文案，不透传上游错误体）；编排核心不依赖 `gin.Context`——调用侧
+  身份与溯源经 `relayCall` 快照传递，可脱离 HTTP 表驱动单测（`orchestrator_test.go`
+  ：候选过滤与熔断旁路、密钥级冷却切换、5xx/网络/HTML 切换与过期快照清空、流式
+  首帧前/后切换决策、耗尽归因与日志/熔断记账）。
+  前版 v1.91（对应 PRD v1.5.95）。**标准客户端原样透传与失败切换错误隔离**：
   ① `privacy.Policy` 新增 `version`（`currentPolicyVersion = 2`），`DefaultPolicy` 与前端
   `web/src/pages/Privacy.tsx` `DEFAULT_POLICY` 默认关闭 L1/L2/L3，原样透传标准客户端请求头
   （`User-Agent`、`X-Stainless-*`、`x-app`、`anthropic-beta` 等）与 `metadata.user_id`（`FilterHeaders`
@@ -921,22 +935,37 @@ graph LR
    首个组合并在执行时原子认领；该模型全部候选渠道熔断时旁路（视图置空，与无
    熔断行为一致）；参与尝试的渠道同时触发按需线路预热（§6）
 
-### 5.3 转发管线
+### 5.3 转发管线（v1.92 统一编排）
+
+三条代理管线（核心管线 chat/anthropic/gemini、OpenAI Responses、completions/
+embeddings/images 透传）共用同一套失败切换骨架 `runRelay`（`orchestrator.go`），
+管线自身只保留协议差异（`relayPipe` adapter）：
+
+- **核心管线**（`relay`）：入站协议转换（`buildUpstreamRequest`，含 anthropic
+  `?beta=true` 查询透传与 X-Keyway-Dropped 丢弃标注）、gemini 4xx 回落非流式、
+  流式方言按出站协议选择；
+- **Responses**（`HandleOpenAIResponses`）：chatgpt 密钥出站规范化与端点差异
+  （FR-K11）、请求体按渠道缓存复用；
+- **透传管线**（`HandleOpenAIPassthrough`）：非流式原样透传，耗尽走固定文案
+  （不透传上游错误体），其余失败切换/密钥冷却/熔断记账与核心管线同源。
 
 ```
 入站请求
  ├ MaxBytesReader(50MB)
  ├ 解析 protocol（按路径）+ 提取 model
- ├ 令牌鉴权 → user
- ├ resolve → channel 列表 → attempt plan
- ├ 逐组合执行：
- │   ├ convert.In{openai|anthropic} → channel.type 对应出站结构
- │   ├ http.Client（按 path 从 proxyman 取，连接池复用）
- │   ├ 拨号/TLS 超时 10s（渠道可覆盖）；响应头超时默认 1800s 可配
- │   ├ 流式：SSE 逐块转换写出（http.Flusher，无缓冲）
- │   └ 非流式：读全 body 转换写出
- ├ usage 抽取：openai 取最后 chunk usage / anthropic 取 message_delta.usage
- └ 异步投递日志（见 §8）
+ ├ 令牌鉴权 → user → relayCall 快照（token/user/effort/来源 IP/UA）
+ ├ resolve → 协议过滤（OAuth 密钥/端点兼容性）→ runRelay（统一编排）
+ │   ├ 熔断视图与空计划旁路（FR-B3）→ attempt plan（§5.2）
+ │   ├ 逐组合执行（半开认领 FR-B2）：
+ │   │   ├ relayPipe.BuildRequest → 出站端点/请求体（模型映射/协议转换）
+ │   │   ├ http.Client（按 path 从 proxyman 取，连接池复用）
+ │   │   ├ 拨号/TLS 超时 10s（渠道可覆盖）；响应头超时默认 1800s 可配
+ │   │   ├ 失败分类（failKind）→ 密钥冷却/渠道状态/熔断分段记账/逐次日志
+ │   │   ├ 流式：首帧窥探（FR-SG2）后 SSE 逐块转换写出（http.Flusher）
+ │   │   └ 非流式：读全 body 转换写出
+ │   └ 耗尽：末次错误透传（来源标注 + Retry-After，FR-R10）或固定文案
+ └ usage 抽取：openai 取最后 chunk usage / anthropic 取 message_delta.usage
+   异步投递日志（见 §8）
 ```
 
 ### 5.4 渠道×模型熔断器（breaker，v1.5.45）

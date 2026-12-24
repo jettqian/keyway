@@ -19,7 +19,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"keyway/internal/breaker"
 	"keyway/internal/chatgpt"
 	"keyway/internal/claude"
 	"keyway/internal/convert"
@@ -63,96 +62,84 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 			respondOpenAIError(c, http.StatusBadRequest, "缺少 model 字段")
 			return
 		}
-		token, user := ctxTokenUser(c)
+		call := relayCallFrom(c)
 		// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏）
 		body, privSess, forward, ok := s.applyPrivacyRequest(c, "openai", probe.Model, body)
 		if !ok {
 			return
 		}
-		matched, defaults, err := s.Routing.Resolve(user.ID, probe.Model, token.RouteFilter(), deref(token.ModelScope))
+		matched, defaults, err := s.Routing.Resolve(call.user.ID, probe.Model, call.token.RouteFilter(), deref(call.token.ModelScope))
 		if err != nil {
 			respondOpenAIError(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		// chatgpt / claude 后端均无本端点：只用常规 API 密钥
-		candidates := withoutOAuthKeys(append(matched, defaults...))
-		// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图
-		// （否则"唯一可用渠道熔断 + 其余渠道不兼容"会被误判为存在可用候选）
-		viable := make([]*routing.ResolvedChannel, 0, len(candidates))
-		for _, rc := range candidates {
+		// chatgpt / claude 后端均无本端点：只用常规 API 密钥；协议不兼容的渠道
+		// 必然不会尝试，先剔除再算熔断视图（否则「唯一可用渠道熔断 + 其余渠道
+		// 不兼容」会被误判为存在可用候选）
+		var viable []*routing.ResolvedChannel
+		for _, rc := range withoutOAuthKeys(append(matched, defaults...)) {
 			if rc.Channel.ForwardMode == "convert" && rc.Channel.Type != "openai" {
 				continue
 			}
 			viable = append(viable, rc)
 		}
-		view := s.breakerView(viable, probe.Model)
-		now := time.Now().Unix()
-		reqStart := time.Now()
-		recorded := map[int64]bool{} // 熔断失败只按渠道记一次（matched+defaults 可能重复命中）
-		for _, rc := range viable {
-			if view != nil && view.Open(rc.Channel.ID) && !view.Due(rc.Channel.ID, now) {
-				continue // 熔断冷却中：跳过该渠道
-			}
-			upstreamModel := mapModel(rc.Channel, probe.Model)
-			m := map[string]any{}
-			if err := jsonx.Decode(body, &m); err != nil {
-				respondOpenAIError(c, http.StatusBadRequest, "非法 JSON: "+err.Error())
-				return
-			}
-			m["model"] = upstreamModel
-			sendBody, _ := json.Marshal(m)
-			tried := false
-			segErr := "" // 段落失败原因（熔断 last_error 用，取末次失败摘要）
-			for _, a := range s.planFor(rc, probe.Model, view) {
-				if a.trial && !s.Breaker.ClaimHalfOpen(rc.Channel.ID, probe.Model) {
-					continue // 半开试探已被并发请求认领
-				}
-				tried = true
-				a.protocol = "openai"
-				a.request = forward
-				resp, _, err := s.sendUpstream(a, "POST", httpx.UpstreamEndpoint(a.lineURL, path), sendBody, false)
-				if err != nil {
-					segErr = err.Error()
-					s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, http.StatusBadGateway, segErr, reqStart)
-					continue
-				}
-				if isHTMLResponse(resp) || isHTMLBlock(resp) {
-					// 上游返回 HTML（2xx SPA 回退 / 边缘拦截页）：换组合
-					io.Copy(io.Discard, resp.Body)
-					resp.Body.Close()
-					segErr = htmlErrorSummary(resp, "")
-					s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, http.StatusBadGateway, segErr, reqStart)
-					continue
-				}
-				if resp.StatusCode >= 500 {
-					errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-					resp.Body.Close()
-					segErr = upstreamStatusError(resp.StatusCode, errBody)
-					s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, segErr, reqStart)
-					continue
-				}
-				s.recordUpstreamOutcome(rc.Channel.ID, probe.Model, resp.StatusCode)
-				recorded[rc.Channel.ID] = true
-				passthroughResponse(c, resp, privSess)
-				s.submitLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, convert.Usage{}, 0, 0)
-				return
-			}
-			if tried && !recorded[rc.Channel.ID] {
-				if segErr == "" {
-					segErr = "全部组合尝试失败"
-				}
-				s.Breaker.RecordFailure(rc.Channel.ID, probe.Model, segErr)
-				recorded[rc.Channel.ID] = true
-			}
-		}
-		respondOpenAIError(c, http.StatusBadGateway, "无可用上游（completions/embeddings/images 仅支持 openai 型渠道）")
+		pipe := &passthroughPipe{s: s, c: c, path: path, body: body, forward: forward, privSess: privSess, sendBody: map[int64][]byte{}}
+		s.runRelay(call, pipe, viable, probe.Model)
 	}
+}
+
+// passthroughPipe completions/embeddings/images 透传管线 adapter：非流式、
+// 耗尽不透传上游错误体（固定文案收尾）；失败切换与熔断记账由 runRelay 统一承担
+type passthroughPipe struct {
+	s        *Server
+	c        *gin.Context
+	path     string
+	body     []byte
+	forward  *http.Request
+	privSess *privacy.Session
+	sendBody map[int64][]byte // 渠道 → 模型映射后的请求体缓存（同渠道密钥复用）
+}
+
+func (p *passthroughPipe) Inbound() string                           { return "openai" }
+func (p *passthroughPipe) StreamWanted() bool                        { return false }
+func (p *passthroughPipe) WantsStream(*attempt, *http.Response) bool { return false }
+func (p *passthroughPipe) StreamDialect(*attempt) streamDialect      { return dialectChat }
+func (p *passthroughPipe) PromptEst() int                            { return 0 }
+func (p *passthroughPipe) ExhaustedPassthrough() bool                { return false }
+func (p *passthroughPipe) ExhaustedMessage() string {
+	return "无可用上游（completions/embeddings/images 仅支持 openai 型渠道）"
+}
+
+func (p *passthroughPipe) BuildRequest(a *attempt, upstreamModel string) (*upstreamRequest, error) {
+	sendBody, ok := p.sendBody[a.rc.Channel.ID]
+	if !ok {
+		m := map[string]any{}
+		if err := jsonx.Decode(p.body, &m); err != nil {
+			return nil, fmt.Errorf("非法 JSON: %w", err)
+		}
+		m["model"] = upstreamModel
+		sendBody, _ = json.Marshal(m)
+		p.sendBody[a.rc.Channel.ID] = sendBody
+	}
+	a.protocol = "openai"
+	a.request = p.forward
+	return &upstreamRequest{url: httpx.UpstreamEndpoint(a.lineURL, p.path), body: sendBody}, nil
+}
+
+func (p *passthroughPipe) WriteBodyFinal(_ *attempt, _ *upstreamRequest, resp *http.Response, _ time.Time) relayFinal {
+	passthroughResponse(p.c, resp, p.privSess)
+	return relayFinal{}
+}
+
+func (p *passthroughPipe) WriteStreamFinal(_ *attempt, _ *upstreamRequest, _ *http.Response, _ time.Time) (relayFinal, streamFate, string, bool) {
+	// WantsStream 恒为 false，不会被调用
+	return relayFinal{}, fateAborted, "透传管线不支持流式", false
 }
 
 // HandleOpenAIResponses POST /v1/responses（OpenAI Responses API，Codex 默认协议）
 // 仅 openai 型渠道：模型名映射后透传到上游 /responses；流式逐块回写。
-// 失败切换与 chat 管线同策略：网络错误/5xx 换线路组合，401/402/403/429 换 key
-// （429/402 冷却）。
+// 失败切换与熔断记账由 runRelay 统一承担：网络错误/5xx 换线路组合，
+// 401/402/403/429 换 key（429/402 冷却）
 func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 	body := readBody(c, s.Cfg.BodyLimitMB)
 	if body == nil {
@@ -170,13 +157,14 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 		respondOpenAIError(c, http.StatusBadRequest, "缺少 model 字段")
 		return
 	}
-	token, user := ctxTokenUser(c)
+	call := relayCallFrom(c)
 	// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏）
 	body, privSess, forward, ok := s.applyPrivacyRequest(c, "openai", probe.Model, body)
 	if !ok {
 		return
 	}
-	matched, defaults, err := s.Routing.Resolve(user.ID, probe.Model, token.RouteFilter(), deref(token.ModelScope))
+	call.effort = reasoningEffortOf("openai", body)
+	matched, defaults, err := s.Routing.Resolve(call.user.ID, probe.Model, call.token.RouteFilter(), deref(call.token.ModelScope))
 	if err != nil {
 		respondOpenAIError(c, http.StatusInternalServerError, err.Error())
 		return
@@ -186,9 +174,7 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 			fmt.Sprintf("model %s 未命中任何渠道，请到控制台配置或设置默认渠道", probe.Model))
 		return
 	}
-	reqStart := time.Now()
-	c.Set(ctxEffortKey, reasoningEffortOf("openai", body))
-	// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图（同 completions 管线）
+	// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图（同 completions 管线）：
 	// chatgpt 后端仅支持 /responses；claude 后端仅支持 Anthropic /messages，在此剔除
 	var viable []*routing.ResolvedChannel
 	for _, rc := range withoutClaudeKeys(append(matched, defaults...)) {
@@ -197,150 +183,78 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 		}
 		viable = append(viable, rc)
 	}
-	view := s.breakerView(viable, probe.Model)
-	now := time.Now().Unix()
-	var (
-		lastStatus     int
-		lastBody       []byte
-		lastErr        string
-		lastRetryAfter string // 上游 429/503 的 Retry-After（FR-R10）
-		lastSrc        string // 最后一次失败尝试的来源（渠道名·线路 host，FR-R10）
-		lastFused      bool   // 失败尝试发生时该渠道是否熔断中（FR-R10）
-	)
-	recorded := map[int64]bool{} // 熔断失败只按渠道记一次（matched+defaults 可能重复命中）
-	for _, rc := range viable {
-		if view != nil && view.Open(rc.Channel.ID) && !view.Due(rc.Channel.ID, now) {
-			continue // 熔断冷却中：跳过该渠道
-		}
-		upstreamModel := mapModel(rc.Channel, probe.Model)
-		m := map[string]any{}
-		if e := jsonx.Decode(body, &m); e != nil {
-			respondOpenAIError(c, http.StatusBadRequest, "非法 JSON: "+e.Error())
-			return
+	pipe := &responsesPipe{s: s, c: c, body: body, forward: forward, stream: probe.Stream, privSess: privSess,
+		decoded: map[int64]map[string]any{}, sendBody: map[int64][]byte{}, chatgptBody: map[int64][]byte{}}
+	s.runRelay(call, pipe, viable, probe.Model)
+}
+
+// responsesPipe OpenAI Responses 管线 adapter（chatgpt 密钥的出站形态见
+// BuildRequest，FR-K11）；失败切换与熔断记账由 runRelay 统一承担
+type responsesPipe struct {
+	s           *Server
+	c           *gin.Context
+	body        []byte
+	forward     *http.Request
+	stream      bool
+	privSess    *privacy.Session
+	decoded     map[int64]map[string]any // 渠道 → 解码后的请求体（含映射后的模型名）
+	sendBody    map[int64][]byte         // 渠道 → 序列化请求体（常规密钥）
+	chatgptBody map[int64][]byte         // 渠道 → chatgpt 规范化请求体（按需生成，同渠道复用）
+}
+
+func (p *responsesPipe) Inbound() string                           { return "openai" }
+func (p *responsesPipe) StreamWanted() bool                        { return p.stream }
+func (p *responsesPipe) WantsStream(*attempt, *http.Response) bool { return p.stream }
+func (p *responsesPipe) StreamDialect(*attempt) streamDialect      { return dialectResponses }
+func (p *responsesPipe) PromptEst() int                            { return 0 }
+func (p *responsesPipe) ExhaustedPassthrough() bool                { return true }
+func (p *responsesPipe) ExhaustedMessage() string {
+	return "全部上游不可达（responses 仅支持 openai 型渠道）"
+}
+
+func (p *responsesPipe) BuildRequest(a *attempt, upstreamModel string) (*upstreamRequest, error) {
+	a.protocol = "openai"
+	a.request = p.forward
+	chID := a.rc.Channel.ID
+	m, ok := p.decoded[chID]
+	if !ok {
+		m = map[string]any{}
+		if e := jsonx.Decode(p.body, &m); e != nil {
+			return nil, fmt.Errorf("非法 JSON: %w", e)
 		}
 		m["model"] = upstreamModel
-		sendBody, _ := json.Marshal(m)
-		var chatgptBody []byte // chatgpt 密钥的规范化请求体（按需生成，同渠道复用）
-		tried := false
-		for _, a := range s.planFor(rc, probe.Model, view) {
-			if a.trial && !s.Breaker.ClaimHalfOpen(rc.Channel.ID, probe.Model) {
-				continue // 半开试探已被并发请求认领
-			}
-			tried = true
-			a.protocol = "openai"
-			a.request = forward
-			// 按密钥决定出站形态：chatgpt 后端端点无 /v1 段（纯追加拼接
-			// /codex/responses），请求体需规范化（store:false、input 数组，FR-K11）；
-			// 常规密钥维持 /v1 拼接与原样请求体
-			endpoint, reqBody := httpx.UpstreamEndpoint(a.lineURL, "/responses"), sendBody
-			if a.key.Kind == store.KeyKindChatGPT {
-				if chatgptBody == nil {
-					cm := maps.Clone(m)
-					chatgpt.PrepareRequest(cm)
-					chatgptBody, _ = json.Marshal(cm)
-				}
-				endpoint, reqBody = httpx.UpstreamEndpointBare(a.lineURL, "/responses"), chatgptBody
-			}
-			resp, _, err := s.sendUpstream(a, "POST", endpoint, reqBody, probe.Stream)
-			if err != nil {
-				lastStatus, lastBody, lastRetryAfter = 0, nil, ""
-				lastErr = err.Error()
-				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
-				if !errors.Is(err, errKeyUnavailable) { // 凭据问题已记在密钥上，不污染渠道状态
-					s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, err.Error())
-				}
-				s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, http.StatusBadGateway, err.Error(), reqStart)
-				continue
-			}
-			if isHTMLResponse(resp) || isHTMLBlock(resp) {
-				// 上游返回 HTML（2xx SPA 回退 / 边缘拦截页）：线路问题而非密钥问题，换组合
-				io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				lastStatus, lastBody, lastRetryAfter = 0, nil, ""
-				lastErr = htmlErrorSummary(resp, "/responses ")
-				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
-				s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, lastErr)
-				s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, http.StatusBadGateway, lastErr, reqStart)
-				continue
-			}
-			if keyLevelStatus(resp.StatusCode) {
-				lastStatus = resp.StatusCode
-				lastBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-				resp.Body.Close()
-				if cool := s.keyErrorCooldown(resp, lastBody, a.key); cool > 0 {
-					s.Routing.UpdateKeyCooldown(a.key.ID, cool)
-				}
-				s.Routing.MarkKeyError(a.key.ID, fmt.Sprintf("上游 %d", resp.StatusCode))
-				lastErr = upstreamStatusError(resp.StatusCode, lastBody)
-				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
-				lastRetryAfter = ""
-				if resp.StatusCode == http.StatusTooManyRequests {
-					lastRetryAfter = resp.Header.Get("Retry-After")
-				}
-				s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, lastErr, reqStart)
-				continue
-			}
-			if resp.StatusCode >= 500 {
-				lastStatus = resp.StatusCode
-				lastBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-				resp.Body.Close()
-				lastErr = upstreamStatusError(resp.StatusCode, lastBody)
-				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
-				lastRetryAfter = ""
-				if resp.StatusCode == http.StatusServiceUnavailable {
-					lastRetryAfter = resp.Header.Get("Retry-After")
-				}
-				s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, fmt.Sprintf("上游 %d", resp.StatusCode))
-				s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, lastErr, reqStart)
-				continue
-			}
-			// 流式：先窥探首帧再提交（FR-SG2，与 chat 管线同策略；oct-yescode 案例）
-			if probe.Stream {
-				u, ttft, total, fate, summary, committed := s.streamResponse(c, a, "openai", resp, reqStart, 0, dialectResponses, privSess)
-				if !committed {
-					lastStatus, lastBody, lastRetryAfter = 0, nil, ""
-					lastErr = summary
-					lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(rc.Channel.ID)
-					s.Routing.MarkChannelStatus(rc.Channel.ID, false, summary)
-					s.submitFailureLog(c, a, "openai", probe.Model, upstreamModel, http.StatusBadGateway, summary, reqStart)
-					continue
-				}
-				recorded[rc.Channel.ID] = true // 结局记账已完成，渠道段落不再重复计
-				mark := ""
-				if fate == fateErrFrame || fate == fateAborted {
-					mark = summary
-				}
-				s.Routing.MarkChannelStatus(rc.Channel.ID, mark == "", mark)
-				s.recordStreamOutcome(rc.Channel.ID, probe.Model, fate, summary)
-				s.submitLogWithError(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, u, ttft, total, mark)
-				return
-			}
-			s.recordUpstreamOutcome(rc.Channel.ID, probe.Model, resp.StatusCode)
-			recorded[rc.Channel.ID] = true
-			s.Routing.MarkChannelStatus(rc.Channel.ID, resp.StatusCode < 400, "")
-			u, ttft, total := s.bodyResponse(c, a, "openai", resp, reqStart, 0, privSess)
-			s.submitLog(c, a, "openai", probe.Model, upstreamModel, resp.StatusCode, u, ttft, total)
-			return
-		}
-		if tried && !recorded[rc.Channel.ID] {
-			s.Breaker.RecordFailure(rc.Channel.ID, probe.Model, lastErr)
-			recorded[rc.Channel.ID] = true
+		p.decoded[chID] = m
+	}
+	sendBody, ok := p.sendBody[chID]
+	if !ok {
+		sendBody, _ = json.Marshal(m)
+		p.sendBody[chID] = sendBody
+	}
+	// 按密钥决定出站形态：chatgpt 后端端点无 /v1 段（纯追加拼接 /codex/responses），
+	// 请求体需规范化（store:false、input 数组，FR-K11）；常规密钥维持 /v1 拼接
+	endpoint := httpx.UpstreamEndpoint(a.lineURL, "/responses")
+	if a.key.Kind == store.KeyKindChatGPT {
+		endpoint = httpx.UpstreamEndpointBare(a.lineURL, "/responses")
+		if cb, ok := p.chatgptBody[chID]; ok {
+			sendBody = cb
+		} else {
+			cm := maps.Clone(m)
+			chatgpt.PrepareRequest(cm)
+			sendBody, _ = json.Marshal(cm)
+			p.chatgptBody[chID] = sendBody
 		}
 	}
-	// 全部组合耗尽：每次失败尝试已逐条落日志，这里透传最后一次上游错误
-	// （v1.5.78 起附来源标注与 Retry-After，FR-R10）
-	if lastStatus > 0 {
-		respondRawOrConverted(c, "openai", lastStatus, lastBody, false, lastRetryAfter, lastSrc, lastFused)
-		return
-	}
-	msg := "全部上游不可达（responses 仅支持 openai 型渠道）"
-	if lastSrc != "" {
-		msg = srcTag(lastSrc, lastFused) + msg
-	}
-	if lastErr != "" {
-		msg += "：" + lastErr
-	}
-	respondOpenAIError(c, http.StatusBadGateway, msg)
+	return &upstreamRequest{url: endpoint, body: sendBody}, nil
+}
+
+func (p *responsesPipe) WriteBodyFinal(a *attempt, _ *upstreamRequest, resp *http.Response, reqStart time.Time) relayFinal {
+	u, ttft, total := p.s.bodyResponse(p.c, *a, "openai", resp, reqStart, 0, p.privSess)
+	return relayFinal{usage: u, ttft: ttft, total: total}
+}
+
+func (p *responsesPipe) WriteStreamFinal(a *attempt, _ *upstreamRequest, resp *http.Response, reqStart time.Time) (relayFinal, streamFate, string, bool) {
+	u, ttft, total, fate, summary, committed := p.s.streamResponse(p.c, *a, "openai", resp, reqStart, 0, dialectResponses, p.privSess)
+	return relayFinal{usage: u, ttft: ttft, total: total}, fate, summary, committed
 }
 
 // passthroughResponse 原样回写上游响应（若开启内容保护则在响应侧换回占位符）
@@ -454,14 +368,15 @@ func (s *Server) HandleModels(c *gin.Context) {
 // ---------- 核心管线 ----------
 
 func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, gemini geminiEndpoint) {
-	token, user := ctxTokenUser(c)
+	call := relayCallFrom(c)
 	// 三层隐私保护（L2 元数据/环境/图片 + L3 内容脱敏；失败按 Fail-Closed 拦截返回 503）
 	rawBody, privSess, forward, ok := s.applyPrivacyRequest(c, inbound, model, rawBody)
 	if !ok {
 		return
 	}
+	call.effort = reasoningEffortOf(inbound, rawBody)
 
-	matched, defaults, err := s.Routing.Resolve(user.ID, model, token.RouteFilter(), deref(token.ModelScope))
+	matched, defaults, err := s.Routing.Resolve(call.user.ID, model, call.token.RouteFilter(), deref(call.token.ModelScope))
 	if err != nil {
 		respondProtocolError(c, inbound, http.StatusInternalServerError, err.Error())
 		return
@@ -477,188 +392,122 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 		return
 	}
 
-	view := s.breakerView(append(matched, defaults...), model)
-	attempts := s.plan(matched, defaults, model, view)
-	if len(attempts) == 0 && view != nil {
-		// 过滤后无任何尝试（熔断渠道 + 其余渠道无密钥等）→ 旁路重试，可用性优先
-		attempts = s.plan(matched, defaults, model, nil)
+	pipe := &corePipe{s: s, c: c, inbound: inbound, rawBody: rawBody, forward: forward,
+		gemini: gemini, stream: requestWantsStream(rawBody), privSess: privSess}
+	if inbound == "gemini" {
+		pipe.stream = gemini.stream()
 	}
-	reqStart := time.Now()
-	stream := gemini.stream()
-	if inbound != "gemini" {
-		stream = requestWantsStream(rawBody)
-	}
-	c.Set(ctxEffortKey, reasoningEffortOf(inbound, rawBody))
-	var (
-		lastStatus     int
-		lastBody       []byte
-		lastErr        string
-		lastCrossProto bool   // 最后一次失败尝试是否跨协议（决定错误体是否需要转换）
-		lastRetryAfter string // 上游 429/503 的 Retry-After（透传给客户端正确退避，FR-R10）
-		lastSrc        string // 最后一次失败尝试的来源（渠道名·线路 host，FR-R10）
-		lastFused      bool   // 失败尝试发生时该渠道是否熔断中（旁路/试探，FR-R10）
-	)
-	// 熔断记录：按渠道分段，段落内全部尝试耗尽 → 记一次「渠道×模型」失败（FR-B1）
-	var (
-		segCh    int64
-		segTried bool
-		segErr   string
-	)
-	closeSeg := func() {
-		if segCh != 0 && segTried {
-			s.Breaker.RecordFailure(segCh, model, segErr)
-		}
-	}
-	for _, a := range attempts {
-		if a.rc.Channel.ID != segCh {
-			closeSeg()
-			segCh, segTried, segErr = a.rc.Channel.ID, false, ""
-		}
-		if a.trial && !s.Breaker.ClaimHalfOpen(a.rc.Channel.ID, model) {
-			continue // 半开试探已被并发请求认领，跳过该渠道
-		}
-		segTried = true
-		a.protocol = inbound
-		if a.rc.Channel.ForwardMode == "convert" {
-			a.protocol = a.rc.Channel.Type
-		}
-		a.request = forward
-		upstreamModel := mapModel(a.rc.Channel, model)
-		sendBody, targetURL, dropped, cross, err := s.buildUpstreamRequest(inbound, a.protocol, rawBody, a, upstreamModel, gemini)
-		if err != nil {
-			respondProtocolError(c, inbound, http.StatusBadRequest, err.Error())
-			return
-		}
+	s.runRelay(call, pipe, append(matched, defaults...), model)
+}
 
-		resp, _, err := s.sendUpstream(a, "POST", targetURL, sendBody, stream)
-		if err != nil {
-			lastStatus, lastBody, lastRetryAfter = 0, nil, ""
-			lastErr = err.Error()
-			lastCrossProto = cross
-			segErr = err.Error()
-			lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
-			if !errors.Is(err, errKeyUnavailable) { // 凭据问题已记在密钥上，不污染渠道状态
-				s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, err.Error())
-			}
-			s.submitFailureLog(c, a, inbound, model, upstreamModel, http.StatusBadGateway, err.Error(), reqStart)
-			continue // 网络错误 → 下一组合
-		}
+// corePipe chat/anthropic/gemini 核心管线 adapter（协议转换见 BuildRequest →
+// buildUpstreamRequest）；失败切换与熔断记账由 runRelay 统一承担
+type corePipe struct {
+	s        *Server
+	c        *gin.Context
+	inbound  string
+	rawBody  []byte
+	forward  *http.Request
+	gemini   geminiEndpoint
+	stream   bool
+	privSess *privacy.Session
+}
 
-		// 上游返回 HTML（2xx SPA 回退 / 边缘拦截页）：线路问题而非密钥问题，换组合
-		if isHTMLResponse(resp) || isHTMLBlock(resp) {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			lastStatus, lastBody, lastRetryAfter = 0, nil, ""
-			lastErr = htmlErrorSummary(resp, "")
-			lastCrossProto = cross
-			segErr = lastErr
-			lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
-			s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, lastErr)
-			s.submitFailureLog(c, a, inbound, model, upstreamModel, http.StatusBadGateway, lastErr, reqStart)
-			continue
-		}
+func (p *corePipe) Inbound() string            { return p.inbound }
+func (p *corePipe) StreamWanted() bool         { return p.stream }
+func (p *corePipe) ExhaustedPassthrough() bool { return true }
+func (p *corePipe) ExhaustedMessage() string   { return "全部上游不可达" }
 
-		// 密钥级错误（鉴权/限流/计费限额）→ 换 key；429/402 设置冷却
-		if keyLevelStatus(resp.StatusCode) {
-			lastStatus = resp.StatusCode
-			lastBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			if cool := s.keyErrorCooldown(resp, lastBody, a.key); cool > 0 {
-				s.Routing.UpdateKeyCooldown(a.key.ID, cool)
-			}
-			s.Routing.MarkKeyError(a.key.ID, fmt.Sprintf("上游 %d", resp.StatusCode))
-			lastCrossProto = cross
-			segErr = upstreamStatusError(resp.StatusCode, lastBody)
-			lastErr = segErr
-			lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
-			lastRetryAfter = ""
-			if resp.StatusCode == http.StatusTooManyRequests {
-				lastRetryAfter = resp.Header.Get("Retry-After") // 透传给客户端正确退避（FR-R10）
-			}
-			resp.Body.Close()
-			s.submitFailureLog(c, a, inbound, model, upstreamModel, resp.StatusCode, segErr, reqStart)
-			continue
-		}
-		// 5xx → 换组合
-		if resp.StatusCode >= 500 {
-			lastStatus = resp.StatusCode
-			lastBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			lastCrossProto = cross
-			resp.Body.Close()
-			segErr = upstreamStatusError(resp.StatusCode, lastBody)
-			lastErr = segErr
-			lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
-			lastRetryAfter = ""
-			if resp.StatusCode == http.StatusServiceUnavailable {
-				lastRetryAfter = resp.Header.Get("Retry-After")
-			}
-			s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, fmt.Sprintf("上游 %d", resp.StatusCode))
-			s.submitFailureLog(c, a, inbound, model, upstreamModel, resp.StatusCode, segErr, reqStart)
-			continue
-		}
-
-		// 流式：先窥探首帧再提交（FR-SG2）——首帧错误/超时/零数据终止按上游
-		// 失败换下一组合，未向客户端写出任何字节（无损切换）
-		if stream && (inbound != "gemini" || resp.StatusCode < 400) {
-			if len(dropped) > 0 {
-				c.Header("X-Keyway-Dropped", strings.Join(dropped, ","))
-			}
-			dialect := dialectChat
-			if a.protocol == "anthropic" {
-				dialect = dialectAnthropic
-			} else if a.protocol == "gemini" {
-				dialect = dialectGemini
-			}
-			promptEst := estimateRequestTokens(inbound, rawBody)
-			u, ttft, total, fate, summary, committed := s.streamResponse(c, a, inbound, resp, reqStart, promptEst, dialect, privSess)
-			if !committed {
-				lastStatus, lastBody, lastRetryAfter = 0, nil, ""
-				lastCrossProto = cross
-				segErr = summary
-				lastErr = summary
-				lastSrc, lastFused = attemptSrc(a), view != nil && view.Open(a.rc.Channel.ID)
-				s.Routing.MarkChannelStatus(a.rc.Channel.ID, false, summary)
-				s.submitFailureLog(c, a, inbound, model, upstreamModel, http.StatusBadGateway, summary, reqStart)
-				continue
-			}
-			// 提交后按流结局记账（FR-SG1）：错误/异常终止计熔断失败并落错误摘要
-			mark := ""
-			if fate == fateErrFrame || fate == fateAborted {
-				mark = summary
-			}
-			s.Routing.MarkChannelStatus(a.rc.Channel.ID, mark == "", mark)
-			s.recordStreamOutcome(a.rc.Channel.ID, model, fate, summary)
-			s.submitLogWithError(c, a, inbound, model, upstreamModel, resp.StatusCode, u, ttft, total, mark)
-			return
-		}
-
-		// 非流式成功（或其他 4xx 透传）：按最终状态维护熔断（2xx/3xx 关闭；404 计为
-		// 模型维度失败，其余 4xx 是客户端侧问题不计）
-		s.recordUpstreamOutcome(a.rc.Channel.ID, model, resp.StatusCode)
-		s.Routing.MarkChannelStatus(a.rc.Channel.ID, resp.StatusCode < 400, "")
-		if len(dropped) > 0 {
-			c.Header("X-Keyway-Dropped", strings.Join(dropped, ","))
-		}
-		promptEst := estimateRequestTokens(inbound, rawBody)
-		u, ttft, total := s.bodyResponse(c, a, inbound, resp, reqStart, promptEst, privSess)
-		s.submitLog(c, a, inbound, model, upstreamModel, resp.StatusCode, u, ttft, total)
-		return
+func (p *corePipe) BuildRequest(a *attempt, upstreamModel string) (*upstreamRequest, error) {
+	a.protocol = p.inbound
+	if a.rc.Channel.ForwardMode == "convert" {
+		a.protocol = a.rc.Channel.Type
 	}
-	closeSeg()
+	a.request = p.forward
+	sendBody, targetURL, dropped, cross, err := p.s.buildUpstreamRequest(p.inbound, a.protocol, p.rawBody, *a, upstreamModel, p.gemini)
+	if err != nil {
+		return nil, err
+	}
+	return &upstreamRequest{url: targetURL, body: sendBody, dropped: dropped, crossProto: cross}, nil
+}
 
-	// 全部组合耗尽：每次失败尝试已逐条落日志，这里透传最后一次上游错误
-	// （v1.5.78 起附来源标注与 Retry-After，FR-R10）
-	if lastStatus > 0 {
-		respondRawOrConverted(c, inbound, lastStatus, lastBody, lastCrossProto, lastRetryAfter, lastSrc, lastFused)
-		return
+// WantsStream gemini 入站 4xx 回落非流式（错误体以 JSON 形态透传）
+func (p *corePipe) WantsStream(_ *attempt, resp *http.Response) bool {
+	return p.stream && (p.inbound != "gemini" || resp.StatusCode < 400)
+}
+
+func (p *corePipe) StreamDialect(a *attempt) streamDialect {
+	switch a.protocol {
+	case "anthropic":
+		return dialectAnthropic
+	case "gemini":
+		return dialectGemini
+	default:
+		return dialectChat
 	}
-	msg := "全部上游不可达"
-	if lastSrc != "" {
-		msg = srcTag(lastSrc, lastFused) + msg
+}
+
+func (p *corePipe) PromptEst() int { return estimateRequestTokens(p.inbound, p.rawBody) }
+
+func (p *corePipe) WriteBodyFinal(a *attempt, pre *upstreamRequest, resp *http.Response, reqStart time.Time) relayFinal {
+	if len(pre.dropped) > 0 {
+		p.c.Header("X-Keyway-Dropped", strings.Join(pre.dropped, ","))
 	}
-	if lastErr != "" {
-		msg += "：" + lastErr
+	u, ttft, total := p.s.bodyResponse(p.c, *a, p.inbound, resp, reqStart, p.PromptEst(), p.privSess)
+	return relayFinal{usage: u, ttft: ttft, total: total}
+}
+
+func (p *corePipe) WriteStreamFinal(a *attempt, pre *upstreamRequest, resp *http.Response, reqStart time.Time) (relayFinal, streamFate, string, bool) {
+	if len(pre.dropped) > 0 {
+		p.c.Header("X-Keyway-Dropped", strings.Join(pre.dropped, ","))
 	}
-	respondProtocolError(c, inbound, http.StatusBadGateway, msg)
+	u, ttft, total, fate, summary, committed := p.s.streamResponse(p.c, *a, p.inbound, resp, reqStart, p.PromptEst(), p.StreamDialect(a), p.privSess)
+	return relayFinal{usage: u, ttft: ttft, total: total}, fate, summary, committed
+}
+
+// ---------- relayCall：调用侧快照与编排核心的写出薄封装（A12） ----------
+
+// relayCall 一次入站请求的调用侧快照（令牌/用户/日志溯源），从 gin.Context
+// 提取一次后向编排核心传递（runRelay），使核心脱离 gin、可表驱动单测
+type relayCall struct {
+	token     *store.Token
+	user      *store.User
+	effort    string       // 请求解析出的推理强度（落库列 reasoning_effort）
+	clientIP  string       // 入站来源 IP 快照
+	userAgent string       // 入站 User-Agent 快照
+	ginCtx    *gin.Context // 调用侧 gin 上下文（写出用；非 HTTP 调用时为 nil，写出 no-op）
+}
+
+// relayCallFrom 从 gin 请求上下文提取调用侧快照（token/用户/来源 IP/UA）；
+// 来源信息由 tokenAuth 在隐私头清洗之前采集
+func relayCallFrom(c *gin.Context) *relayCall {
+	token, user := ctxTokenUser(c)
+	call := &relayCall{token: token, user: user, ginCtx: c}
+	if v, ok := c.Get(ctxClientIPKey); ok {
+		if ip, ok := v.(string); ok {
+			call.clientIP = ip
+		}
+	}
+	if v, ok := c.Get(ctxUserAgentKey); ok {
+		if ua, ok := v.(string); ok {
+			call.userAgent = ua
+		}
+	}
+	return call
+}
+
+// relayRespondError 协议错误响应（编排核心版：非 HTTP 调用时 no-op）
+func (s *Server) relayRespondError(call *relayCall, pipe relayPipe, status int, msg string) {
+	if call != nil && call.ginCtx != nil {
+		respondProtocolError(call.ginCtx, pipe.Inbound(), status, msg)
+	}
+}
+
+// relayRespondRaw 上游错误透传（编排核心版：末次失败快照，非 HTTP 调用时 no-op）
+func (s *Server) relayRespondRaw(call *relayCall, pipe relayPipe, ex *relayExhaustion) {
+	if call != nil && call.ginCtx != nil {
+		respondRawOrConverted(call.ginCtx, pipe.Inbound(), ex.status, ex.body, ex.crossProto, ex.retryAfter, ex.src, ex.fused)
+	}
 }
 
 // buildUpstreamRequest 按入站协议与渠道类型组装上游请求体
@@ -1323,10 +1172,6 @@ func (s *Server) tokenUserOr401(c *gin.Context) (*store.Token, *store.User, bool
 	return tok, user, true
 }
 
-func (s *Server) planFor(rc *routing.ResolvedChannel, model string, view breaker.View) []attempt {
-	return s.plan([]*routing.ResolvedChannel{rc}, nil, model, view)
-}
-
 // recordUpstreamOutcome 以请求的最终上游结果维护熔断（FR-B1/FR-B4）：
 // 2xx/3xx → 关闭熔断（流量切回）；404 与密钥级错误（401/402/403/429，仅出现在
 // 透传型管线——chat/responses 管线中这些码会继续换 key、由段落耗尽统一记录）
@@ -1366,9 +1211,9 @@ func (s *Server) recordStreamOutcome(channelID int64, model string, fate streamF
 	}
 }
 
-// submitLog 异步记录日志（含费用快照与耗时）
-func (s *Server) submitLog(c *gin.Context, a attempt, inbound, model, upstreamModel string, statusCode int, u convert.Usage, ttftMs, totalMs int64) {
-	s.submitLogWithError(c, a, inbound, model, upstreamModel, statusCode, u, ttftMs, totalMs, "")
+// submitFailureLog 异步记录失败尝试日志（编排核心版）
+func (s *Server) submitFailureLog(call *relayCall, a *attempt, inbound, model, upstreamModel string, statusCode int, message string, reqStart time.Time) {
+	s.submitAttemptLog(call, a, inbound, model, upstreamModel, statusCode, convert.Usage{}, 0, time.Since(reqStart).Milliseconds(), message)
 }
 
 // upstreamStatusError 失败尝试的日志/错误摘要：状态码 + 上游错误体 message
@@ -1380,13 +1225,9 @@ func upstreamStatusError(status int, body []byte) string {
 	return fmt.Sprintf("上游 %d", status)
 }
 
-func (s *Server) submitFailureLog(c *gin.Context, a attempt, inbound, model, upstreamModel string, statusCode int, message string, reqStart time.Time) {
-	s.submitLogWithError(c, a, inbound, model, upstreamModel, statusCode, convert.Usage{}, 0, time.Since(reqStart).Milliseconds(), message)
-}
-
-func (s *Server) submitLogWithError(c *gin.Context, a attempt, inbound, model, upstreamModel string, statusCode int, u convert.Usage, ttftMs, totalMs int64, message string) {
-	token, user := ctxTokenUser(c)
-	if a.rc.Channel == nil {
+// submitAttemptLog 异步记录一次尝试的日志（含费用快照、耗时与调用侧溯源快照）
+func (s *Server) submitAttemptLog(call *relayCall, a *attempt, inbound, model, upstreamModel string, statusCode int, u convert.Usage, ttftMs, totalMs int64, message string) {
+	if call == nil || call.user == nil || call.token == nil || a.rc.Channel == nil {
 		return
 	}
 	now := time.Now().Unix()
@@ -1398,8 +1239,8 @@ func (s *Server) submitLogWithError(c *gin.Context, a attempt, inbound, model, u
 		a.rc.Channel.PricingMode, multiplier, a.rc.Channel.CNYRatio, u)
 	l := &store.Log{
 		CreatedAt:        now,
-		UserID:           user.ID,
-		TokenID:          &token.ID,
+		UserID:           call.user.ID,
+		TokenID:          &call.token.ID,
 		ChannelID:        &a.rc.Channel.ID,
 		TemplateSourceID: a.rc.Channel.CopiedFromTemplateID,
 		LineURL:          &a.lineURL,
@@ -1427,22 +1268,15 @@ func (s *Server) submitLogWithError(c *gin.Context, a attempt, inbound, model, u
 		}
 		l.Error = &message
 	}
-	if v, ok := c.Get(ctxEffortKey); ok {
-		if effort, ok := v.(string); ok && effort != "" {
-			l.ReasoningEffort = &effort
-		}
+	// 调用侧溯源快照（relayCallFrom 在隐私头清洗前采集；非 HTTP 调用时为空串）
+	if call.effort != "" {
+		l.ReasoningEffort = &call.effort
 	}
-	// 入站来源快照（tokenAuth 在隐私头清洗前采集）：老调用方未经 tokenAuth
-	// 时不落来源，保持空串
-	if v, ok := c.Get(ctxClientIPKey); ok {
-		if ip, ok := v.(string); ok && ip != "" {
-			l.ClientIP = ip
-		}
+	if call.clientIP != "" {
+		l.ClientIP = call.clientIP
 	}
-	if v, ok := c.Get(ctxUserAgentKey); ok {
-		if ua, ok := v.(string); ok && ua != "" {
-			l.UserAgent = ua
-		}
+	if call.userAgent != "" {
+		l.UserAgent = call.userAgent
 	}
 	s.Logs.Submit(l)
 }
@@ -1472,11 +1306,8 @@ func requestWantsStream(rawBody []byte) bool {
 	return probe.Stream
 }
 
-// ctxEffortKey 请求解析出的推理强度暂存于 gin.Context（submitLogWithError 统一取用）
-const ctxEffortKey = "kw_effort"
-
 // ctxClientIPKey / ctxUserAgentKey 入站来源快照暂存于 gin.Context
-// （tokenAuth 在隐私头清洗前采集，submitLogWithError 统一取用落库）
+// （tokenAuth 在隐私头清洗前采集，relayCallFrom 提取进 relayCall 落库）
 const (
 	ctxClientIPKey  = "kw_client_ip"
 	ctxUserAgentKey = "kw_user_agent"
@@ -1557,31 +1388,6 @@ func mapModel(ch *store.Channel, model string) string {
 // 这类错误重试同一把 key 不会成功，应换 key 继续尝试
 func keyLevelStatus(code int) bool {
 	return code == 401 || code == 402 || code == 403 || code == 429
-}
-
-// keyErrorCooldown 密钥级错误的冷却秒数：429 按 Retry-After 头（缺省
-// KEYWAY_KEY_COOLDOWN_S）；402 计费限额耗尽为长冷却 KEYWAY_QUOTA_COOLDOWN_S
-// （限额多为天/周级，短期内重试同一把 key 必然失败；≤0 回落 3600）；
-// chatgpt 密钥的 429 无 Retry-After 时按错误体的订阅额度重置时间冷却（Plus 周/
-// 5 小时限额，60s 冷却会让耗尽的账号每分钟被白打一次），无重置时间按 402 长冷却；
-// 401/403 不冷却（换 key 即可）
-func (s *Server) keyErrorCooldown(resp *http.Response, body []byte, k *store.Key) int64 {
-	if resp.StatusCode == http.StatusTooManyRequests && k != nil && k.Kind == store.KeyKindChatGPT &&
-		resp.Header.Get("Retry-After") == "" {
-		if sec, ok := chatgpt.UsageLimitReset(body); ok {
-			if sec > 0 {
-				return sec
-			}
-			return s.quotaCooldown()
-		}
-	}
-	switch resp.StatusCode {
-	case http.StatusTooManyRequests:
-		return int64(parseRetryAfter(resp.Header.Get("Retry-After")))
-	case http.StatusPaymentRequired:
-		return s.quotaCooldown()
-	}
-	return 0
 }
 
 // quotaCooldown 额度耗尽类长冷却（KEYWAY_QUOTA_COOLDOWN_S，≤0 回落 3600）

@@ -1,12 +1,23 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.96
+- 版本：v1.5.97
 - 日期：2026-12-24
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.97 **统一转发编排核心（纯重构 + 透传管线能力对齐）**：三条代理管线（chat/
+>   anthropic/gemini 核心管线、OpenAI Responses、completions/embeddings/images 透传）
+>   的失败切换/熔断记账骨架收拢为唯一一处 `runRelay`（`relay/orchestrator.go`），
+>   管线只保留协议 adapter（`relayPipe`）。既有行为全部保持（`?beta=true` 查询透传、
+>   失败切换清空过期 lastStatus/lastBody/lastRetryAfter、日志来源 IP/User-Agent 字段、
+>   HTML 拦截、流式首帧前重试/首帧后不重试、耗尽来源标注与 Retry-After 透传）；透传
+>   管线经统一骨架获得此前缺失的密钥级换 key（401/402/403/429，含 429/402 冷却）、
+>   渠道状态维护与耗尽来源标注（末次上游错误体仍不透传，维持固定文案收尾）。编排
+>   核心脱离 gin.Context，新增表驱动单测（orchestrator_test.go）覆盖候选过滤与熔断
+>   旁路、密钥级冷却切换、5xx/网络/HTML 切换与过期快照清空、流式首帧切换决策、
+>   耗尽归因与日志/熔断记账。
 > - v1.5.96 **三处实现修复与收敛（止血批）**：
 >   ① **日志 CSV 导出修复丢参与行数截断（FR-L3）**：`GET /api/logs/export` 此前静默忽略
 >   `start` / `end` / `statusCode` / `failed` 筛选参数，且导出 PageSize 超过列表单页上限 100
