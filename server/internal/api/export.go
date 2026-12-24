@@ -38,7 +38,11 @@ func (s *Server) handleLogsExport(c *gin.Context) {
 		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
 	}
-	names := s.channelNames(u.ID)
+	names, err := s.Store.ForUser(u.ID).ChannelNames()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "查询渠道失败")
+		return
+	}
 	rows := make([][]string, 0, len(logs))
 	for i := range logs {
 		l := &logs[i]

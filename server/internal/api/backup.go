@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -104,14 +105,18 @@ func (r *configImportResult) warn(format string, args ...any) {
 // 缺省为纯结构（不含任何明文，可分享）
 func (s *Server) handleConfigExport(c *gin.Context) {
 	u := currentUser(c)
+	tt := s.Store.ForUser(u.ID)
 	secrets := c.Query("secrets") == "1"
 	mode := "structure"
 	if secrets {
 		mode = "full"
 	}
 
-	var keys []store.Key
-	s.Store.DB().Where("user_id = ? ORDER BY id", u.ID).Find(&keys)
+	keys, err := tt.ListKeys()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "导出失败")
+		return
+	}
 	keyNameByID := map[int64]string{}
 	outKeys := make([]configExportKey, 0, len(keys))
 	for i := range keys {
@@ -128,8 +133,11 @@ func (s *Server) handleConfigExport(c *gin.Context) {
 		outKeys = append(outKeys, ek)
 	}
 
-	var chans []store.Channel
-	s.Store.DB().Where("user_id = ? ORDER BY id", u.ID).Find(&chans)
+	chans, err := tt.ListChannels()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "导出失败")
+		return
+	}
 	outChans := make([]configExportChan, 0, len(chans))
 	for i := range chans {
 		ec := channelToExport(&chans[i], keyNameByID)
@@ -142,8 +150,11 @@ func (s *Server) handleConfigExport(c *gin.Context) {
 	}
 
 	// 已吊销令牌不导出：吊销即弃用，无迁移价值，且按明文重建等于复活
-	var tokens []store.Token
-	s.Store.DB().Where("user_id = ? AND revoked = 0 ORDER BY id", u.ID).Find(&tokens)
+	tokens, err := tt.ListActiveTokens()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "导出失败")
+		return
+	}
 	outToks := make([]configExportTok, 0, len(tokens))
 	for i := range tokens {
 		t := &tokens[i]
@@ -290,10 +301,12 @@ func (s *Server) handleConfigImport(c *gin.Context) {
 
 func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFile, res *configImportResult) error {
 	now := time.Now().Unix()
+	// 事务内租户隔离入口：导入全程只读写本用户资源（创建类方法强制覆写归属）
+	tt := store.ForUserTx(tx, userID)
 
 	// 1. 密钥
-	var existingKeys []store.Key
-	if err := tx.Where("user_id = ?", userID).Find(&existingKeys).Error; err != nil {
+	existingKeys, err := tt.ListKeys()
+	if err != nil {
 		return err
 	}
 	keyIDByName := map[string]int64{}
@@ -330,9 +343,9 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		if status != 1 && status != 2 {
 			status = 1
 		}
-		k := store.Key{UserID: userID, Name: name, ValueEnc: enc, Note: ek.Note,
+		k := store.Key{Name: name, ValueEnc: enc, Note: ek.Note,
 			Status: status, Kind: keyKindOrAPI(ek.Kind), CreatedAt: now}
-		if err := tx.Create(&k).Error; err != nil {
+		if err := tt.CreateKey(&k); err != nil {
 			return fmt.Errorf("创建密钥「%s」失败: %w", name, err)
 		}
 		keyIDByName[name] = k.ID
@@ -346,15 +359,8 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		res.warn("%d 个账号登录型密钥（ChatGPT / Claude）未导入（令牌不随配置迁移），请在本实例重新登录后绑定渠道", res.KeysChatGPTSkipped)
 	}
 
-	// 2. 渠道（同名跳过复用：重复导入幂等，不产生副本）
-	var existingChans []store.Channel
-	if err := tx.Where("user_id = ?", userID).Find(&existingChans).Error; err != nil {
-		return err
-	}
-	channelIDByName := map[string]int64{}
-	for i := range existingChans {
-		channelIDByName[existingChans[i].Name] = existingChans[i].ID
-	}
+	// 2. 渠道（同名跳过复用：重复导入幂等，不产生副本）；同名判定走租户
+	// 内按名查找（本事务刚创建的渠道同样可见）
 	channelIDByOld := map[int64]int64{}
 	for _, ec := range in.Channels {
 		name := trimOrEmpty(ec.Name)
@@ -363,14 +369,16 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 			res.warn("跳过一个未命名渠道")
 			continue
 		}
-		if existingID, exists := channelIDByName[name]; exists {
+		if existing, err := tt.GetChannelByName(name); err == nil {
 			// 同名渠道复用现有：不新建副本；仍建立 id 映射，
 			// 令牌的渠道绑定据此落到现有渠道
 			if ec.ID != 0 {
-				channelIDByOld[ec.ID] = existingID
+				channelIDByOld[ec.ID] = existing.ID
 			}
 			res.ChannelsReused++
 			continue
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
 		}
 		// 密钥绑定按名称重映射：悬空引用（密钥未导入且本地无同名）丢弃
 		var keyIDs []int64
@@ -409,7 +417,7 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		for _, id := range keyIDs {
 			kinds[id] = keyKindByID[id]
 		}
-		ch := store.Channel{UserID: userID, CreatedAt: now}
+		ch := store.Channel{CreatedAt: now} // UserID 由租户入口强制覆写
 		// 写校验与字段应用统一走深模块（与创建/编辑同序列；密钥按名称重映射
 		// 自本人集合，归属天然成立）
 		if msg, err := s.validateAndApplyChannelWrite(&ch, &ci, channelWriteOptions{
@@ -421,17 +429,16 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		} else if err != nil {
 			return fmt.Errorf("处理渠道「%s」失败: %w", name, err)
 		}
-		if err := tx.Create(&ch).Error; err != nil {
+		if err := tt.CreateChannel(&ch); err != nil {
 			return fmt.Errorf("创建渠道「%s」失败: %w", ch.Name, err)
 		}
-		channelIDByName[ch.Name] = ch.ID // 文件内同名渠道随后续条目跳过复用
 		if ec.ID != 0 {
 			channelIDByOld[ec.ID] = ch.ID
 		}
 		if ch.IsDefault == 1 {
-			tx.Model(&store.Channel{}).
-				Where("user_id = ? AND id != ? AND is_default = 1", userID, ch.ID).
-				Update("is_default", 0)
+			if err := tt.ClearDefaultChannels(ch.ID); err != nil {
+				return err
+			}
 		}
 		res.ChannelsCreated++
 		if drafted {
@@ -443,8 +450,8 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 	}
 
 	// 3. 令牌（同名跳过复用，重复导入幂等）
-	var existingTokens []store.Token
-	if err := tx.Where("user_id = ?", userID).Find(&existingTokens).Error; err != nil {
+	existingTokens, err := tt.ListTokens()
+	if err != nil {
 		return err
 	}
 	tokenNameSet := map[string]bool{}
@@ -518,7 +525,7 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		filter := remapChannels(et.ChannelIDs, 20)
 		order := remapChannels(et.ChannelOrder, 20)
 		t := store.Token{
-			UserID: userID, Name: name,
+			Name:   name,
 			KeyEnc: enc, KeyPrefix: plaintext[:16], KeyHash: crypto.HashToken(plaintext),
 			ChannelIDsJSON: string(mustJSONStr(filter)), ChannelOrderJSON: string(mustJSONStr(order)),
 			Restricted: boolToInt(et.Restricted), CreatedAt: now,
@@ -527,7 +534,7 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 			t.ModelScope = &scope
 		}
 		t.ExpiresAt = et.ExpiresAt
-		if err := tx.Create(&t).Error; err != nil {
+		if err := tt.CreateToken(&t); err != nil {
 			return fmt.Errorf("创建令牌「%s」失败: %w", t.Name, err)
 		}
 		tokenNameSet[name] = true // 文件内同名令牌随后续条目跳过

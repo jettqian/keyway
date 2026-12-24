@@ -1,6 +1,29 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.96。**渠道写校验/应用序列单点化（C3，纯重构）**：渠道创建
+- 版本：v1.97。**租户隔离规则收敛为 store.Tenant 深接口（C1，纯重构）**：
+  `server/internal/api` 下散落的 31 处手写 `user_id = ?` 租户过滤
+  （resources / backup / breakers / logs / model_bindings）与 4 处各自实现的
+  批量归属校验（`ownsKeys`/`keyKinds`/令牌渠道限定两处 count）收敛为唯一
+  深模块 `internal/store/tenant.go`：`st.ForUser(userID)` / 事务内
+  `store.ForUserTx(tx, userID)` 构建租户入口，按业务契约收拢密钥域
+  （`ListKeys`/`GetKey`/`OwnKeyKinds`（归属校验 + id→kind 一次完成）/
+  `CreateKey`（强制覆写归属）/`UpdateKey`/`DeleteKey`）、渠道域
+  （`ListChannels`/`ListEnabledChannels`/`GetChannel`/`GetChannelByName`/
+  `OwnChannelIDs`/`ClearDefaultChannels`/`UpdateChannel`/`DeleteChannel`（级联
+  清理令牌引用））、令牌域（`ListTokens`/`ListActiveTokens`/`GetToken`/
+  `CreateToken`/`UpdateToken`/`DeleteToken`）、绑定与熔断可见性域
+  （`SetModelBinding` 原子重写 + `ListBreakerStates` 子查询限定本人渠道）；
+  `user_id` 过滤只出现在 store 包内。错误契约统一：单个资源跨租户访问与
+  不存在一律 `store.ErrNotFound`（不泄露他租户资源存在性），批量归属失败
+  `store.ErrNotOwned`。api 层用户私有资源读写全部改走租户入口；导入流程
+  在事务内经 `ForUserTx` 同样强制隔离（同名渠道判定改走 `GetChannelByName`）；
+  `usage_logs` 聚合统计仍由 usage 深模块统一隔离，全局表/管理端视角与既有
+  内部包保留 `st.DB()`。编辑渠道持久化由「列 map Updates / 全量 Save 双分支」
+  统一为按列更新（代理留空不变更语义不变）。新增 `store/tenant_test.go`
+  表驱动单测（跨租户读写删、批量归属混入他租户/重复 id、事务内隔离、归属
+  强制覆写、默认标记清理边界、模型绑定重写与回滚）与 `api` 源码守卫测试
+  （api/*.go 非测试文件不得再出现手写 `user_id = ?`/`user_id IN ?`）。
+  前版 v1.96。**渠道写校验/应用序列单点化（C3，纯重构）**：渠道创建
   （`handleCreateChannel`）、编辑（`handleUpdateChannel`）与配置导入
   （`importUserConfig` 渠道段）三个写入口各自拼装的校验与字段应用序列
   （基础字段校验 → 个人代理校验 → 仅代理策略校验 → 密钥归属 → 密钥绑定 →
@@ -647,10 +670,11 @@ keyway/
 │   ├── cmd/keyway/main.go
 │   └── internal/
 │       ├── config/          # 环境变量加载与默认值
-│       ├── store/           # GORM 模型、迁移、仓储
+│       ├── store/           # GORM 模型、迁移、仓储；tenant.go 租户隔离深接口
+│       │                     #   （用户私有资源读写唯一入口，C1/v1.97）
 │       ├── crypto/          # aesgcm、bcrypt、令牌生成
 │       ├── auth/            # 会话、网关令牌查找、飞书 OAuth
-│       ├── api/             # /api console 处理器（按资源分文件）
+│       ├── api/             # /api console 处理器（按资源分文件；用户资源经 store.Tenant）
 │       ├── relay/           # /v1 入口：openai.go / anthropic.go / models.go
 │       ├── convert/         # 转换器（见 §7）+ 金样本测试夹具
 │       ├── oauthkey/        # OAuth 账号密钥深模块：Lifecycle 刷新骨架 + SessionStore

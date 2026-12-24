@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -56,8 +57,11 @@ func maskAccountID(acct string) string {
 }
 
 func (s *Server) handleListKeys(c *gin.Context) {
-	var keys []store.Key
-	s.Store.DB().Where("user_id = ? ORDER BY id", currentUser(c).ID).Find(&keys)
+	keys, err := s.Store.ForUser(currentUser(c).ID).ListKeys()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "查询失败")
+		return
+	}
 	out := make([]gin.H, 0, len(keys))
 	for i := range keys {
 		out = append(out, s.keyDTO(&keys[i]))
@@ -80,11 +84,12 @@ func (s *Server) handleCreateKey(c *gin.Context) {
 		s.fail(c, http.StatusInternalServerError, "加密失败")
 		return
 	}
+	// 归属由租户入口强制覆写（CreateKey）
 	k := store.Key{
-		UserID: currentUser(c).ID, Name: trimOrEmpty(req.Name), ValueEnc: enc,
+		Name: trimOrEmpty(req.Name), ValueEnc: enc,
 		Note: req.Note, Status: 1, CreatedAt: time.Now().Unix(),
 	}
-	if err := s.Store.DB().Create(&k).Error; err != nil {
+	if err := s.Store.ForUser(currentUser(c).ID).CreateKey(&k); err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			s.fail(c, http.StatusBadRequest, "同名密钥已存在")
 			return
@@ -120,15 +125,27 @@ func (s *Server) handleUpdateKey(c *gin.Context) {
 		updates["cooldown_until"] = 0
 		updates["last_error"] = nil
 	}
-	s.Store.DB().Model(k).Updates(updates)
+	if err := s.Store.ForUser(currentUser(c).ID).UpdateKey(k.ID, updates); err != nil {
+		s.fail(c, http.StatusInternalServerError, "更新失败")
+		return
+	}
+	// 按列更新不回写结构体，重读保证响应含新值（与旧行为一致）
+	k, err := s.Store.ForUser(currentUser(c).ID).GetKey(k.ID)
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "读取更新结果失败")
+		return
+	}
 	s.ok(c, gin.H{"key": s.keyDTO(k)})
 }
 
 func (s *Server) handleDeleteKey(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	res := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).Delete(&store.Key{})
-	if res.RowsAffected == 0 {
-		s.fail(c, http.StatusNotFound, "密钥不存在")
+	if err := s.Store.ForUser(currentUser(c).ID).DeleteKey(id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "密钥不存在")
+			return
+		}
+		s.fail(c, http.StatusInternalServerError, "删除失败")
 		return
 	}
 	s.ok(c, gin.H{})
@@ -144,10 +161,13 @@ func (s *Server) handleUpdateKeyStatus(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "status 须为 1（启用）或 2（停用）")
 		return
 	}
-	res := s.Store.DB().Model(&store.Key{}).
-		Where("id = ? AND user_id = ?", id, currentUser(c).ID).Update("status", req.Status)
-	if res.RowsAffected == 0 {
-		s.fail(c, http.StatusNotFound, "密钥不存在")
+	err := s.Store.ForUser(currentUser(c).ID).UpdateKey(id, map[string]any{"status": req.Status})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "密钥不存在")
+			return
+		}
+		s.fail(c, http.StatusInternalServerError, "更新失败")
 		return
 	}
 	s.ok(c, gin.H{})
@@ -156,16 +176,20 @@ func (s *Server) handleUpdateKeyStatus(c *gin.Context) {
 // handleUpdateKeyEditGuard 提取本人密钥；OAuth 账号密钥禁止改值（令牌由 OAuth 流程管理）
 func (s *Server) handleUpdateKeyEditGuard(c *gin.Context, hasValue bool) (*store.Key, bool) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var k store.Key
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&k).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "密钥不存在")
+	k, err := s.Store.ForUser(currentUser(c).ID).GetKey(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "密钥不存在")
+			return nil, false
+		}
+		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return nil, false
 	}
 	if hasValue && s.OAuth.IsOAuthKind(k.Kind) {
 		s.fail(c, http.StatusBadRequest, "账号登录型密钥不支持直接改值，请删除后重新登录或使用刷新")
 		return nil, false
 	}
-	return &k, true
+	return k, true
 }
 
 // handleListPublicProxies 返回已启用的公共代理摘要（不含明文 URL，供登录/刷新选出口）
@@ -203,8 +227,10 @@ func (s *Server) inferKeyProxyURL(userID, keyID int64) string {
 	if s.PM == nil {
 		return ""
 	}
-	var chans []store.Channel
-	s.Store.DB().Where("user_id = ? AND enabled = 1", userID).Order("priority DESC, id").Find(&chans)
+	chans, err := s.Store.ForUser(userID).ListEnabledChannels()
+	if err != nil {
+		return ""
+	}
 	for i := range chans {
 		var ids []int64
 		if json.Unmarshal([]byte(chans[i].KeyIDsJSON), &ids) != nil {
@@ -266,19 +292,26 @@ func (s *Server) handleRefreshKey(c *gin.Context) {
 		s.fail(c, http.StatusBadGateway, err.Error())
 		return
 	}
-	var fresh store.Key
-	s.Store.DB().First(&fresh, k.ID)
-	s.ok(c, gin.H{"key": s.keyDTO(&fresh)})
+	fresh, err := s.Store.ForUser(currentUser(c).ID).GetKey(k.ID)
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "读取密钥失败")
+		return
+	}
+	s.ok(c, gin.H{"key": s.keyDTO(fresh)})
 }
 
 func (s *Server) loadOwnKey(c *gin.Context) (*store.Key, bool) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var k store.Key
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&k).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "密钥不存在")
+	k, err := s.Store.ForUser(currentUser(c).ID).GetKey(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "密钥不存在")
+			return nil, false
+		}
+		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return nil, false
 	}
-	return &k, true
+	return k, true
 }
 
 // handleChatGPTLoginStart 发起 ChatGPT 账号登录（PKCE 回调模式，备用）
@@ -468,8 +501,11 @@ type channelInput struct {
 }
 
 func (s *Server) handleListChannels(c *gin.Context) {
-	var chans []store.Channel
-	s.Store.DB().Where("user_id = ? ORDER BY priority DESC, id", currentUser(c).ID).Find(&chans)
+	chans, err := s.Store.ForUser(currentUser(c).ID).ListChannels()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "查询失败")
+		return
+	}
 	out := make([]gin.H, 0, len(chans))
 	for i := range chans {
 		out = append(out, channelDTO(&chans[i]))
@@ -505,7 +541,7 @@ func (s *Server) handleCreateChannel(c *gin.Context) {
 		}
 		tpl = &t
 	}
-	if err := s.Store.DB().Create(&ch).Error; err != nil {
+	if err := s.Store.ForUser(currentUser(c).ID).CreateChannel(&ch); err != nil {
 		s.fail(c, http.StatusInternalServerError, "创建失败")
 		return
 	}
@@ -513,16 +549,21 @@ func (s *Server) handleCreateChannel(c *gin.Context) {
 		s.Store.DB().Model(tpl).UpdateColumn("copy_count", tpl.CopyCount+1)
 	}
 	if ch.IsDefault == 1 {
-		s.clearOtherDefaults(ch.UserID, ch.ID)
+		s.Store.ForUser(ch.UserID).ClearDefaultChannels(ch.ID)
 	}
 	s.ok(c, gin.H{"channel": channelDTO(&ch)})
 }
 
 func (s *Server) handleUpdateChannel(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var ch store.Channel
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&ch).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "渠道不存在")
+	tt := s.Store.ForUser(currentUser(c).ID)
+	ch, err := tt.GetChannel(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "渠道不存在")
+			return
+		}
+		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
 	}
 	var in channelInput
@@ -530,7 +571,7 @@ func (s *Server) handleUpdateChannel(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "非法请求体")
 		return
 	}
-	msg, err := s.validateAndApplyChannelWrite(&ch, &in, channelWriteOptions{mode: channelWriteUpdate})
+	msg, err := s.validateAndApplyChannelWrite(ch, &in, channelWriteOptions{mode: channelWriteUpdate})
 	if msg != "" {
 		s.fail(c, http.StatusBadRequest, msg)
 		return
@@ -539,27 +580,25 @@ func (s *Server) handleUpdateChannel(c *gin.Context) {
 		s.fail(c, http.StatusInternalServerError, "保存失败")
 		return
 	}
-	var saveErr error
-	if trimOrEmpty(in.ProxyURL) == "" {
-		// 留空表示不变更
-		saveErr = s.Store.DB().Model(&ch).Omit("proxy_url_enc").Updates(map[string]any{
-			"name": ch.Name, "type": ch.Type, "base_urls_json": ch.BaseURLsJSON,
-			"key_ids_json": ch.KeyIDsJSON, "key_strategy": ch.KeyStrategy, "line_strategy": ch.LineStrategy,
-			"allow_public_proxy": ch.AllowPublicProxy, "proxy_policy": ch.ProxyPolicy,
-			"models_json":        ch.ModelsJSON,
-			"model_mapping_json": ch.ModelMappingJSON, "forward_mode": ch.ForwardMode, "priority": ch.Priority,
-			"price_multiplier": ch.PriceMultiplier, "pricing_mode": ch.PricingMode, "cny_ratio": ch.CNYRatio,
-			"is_default": ch.IsDefault, "enabled": ch.Enabled,
-		}).Error
-	} else {
-		saveErr = s.Store.DB().Save(&ch).Error
+	cols := map[string]any{
+		"name": ch.Name, "type": ch.Type, "base_urls_json": ch.BaseURLsJSON,
+		"key_ids_json": ch.KeyIDsJSON, "key_strategy": ch.KeyStrategy, "line_strategy": ch.LineStrategy,
+		"allow_public_proxy": ch.AllowPublicProxy, "proxy_policy": ch.ProxyPolicy,
+		"models_json":        ch.ModelsJSON,
+		"model_mapping_json": ch.ModelMappingJSON, "forward_mode": ch.ForwardMode, "priority": ch.Priority,
+		"price_multiplier": ch.PriceMultiplier, "pricing_mode": ch.PricingMode, "cny_ratio": ch.CNYRatio,
+		"is_default": ch.IsDefault, "enabled": ch.Enabled,
 	}
-	if saveErr != nil {
+	if trimOrEmpty(in.ProxyURL) != "" {
+		// 地址留空表示不变更个人代理；非空时 applyChannelInput 已加密至 ProxyURLEnc
+		cols["proxy_url_enc"] = ch.ProxyURLEnc
+	}
+	if err := tt.UpdateChannel(ch.ID, cols); err != nil {
 		s.fail(c, http.StatusInternalServerError, "保存失败")
 		return
 	}
 	if ch.IsDefault == 1 {
-		s.clearOtherDefaults(ch.UserID, ch.ID)
+		tt.ClearDefaultChannels(ch.ID)
 	}
 	// 改配后清理不再服务模型的熔断行（默认渠道承接任意模型，不清理）
 	if ch.IsDefault != 1 {
@@ -567,12 +606,12 @@ func (s *Server) handleUpdateChannel(c *gin.Context) {
 		json.Unmarshal([]byte(ch.ModelsJSON), &models)
 		s.Breaker.PruneModels(ch.ID, models)
 	}
-	s.ok(c, gin.H{"channel": channelDTO(&ch)})
+	s.ok(c, gin.H{"channel": channelDTO(ch)})
 }
 
 func (s *Server) handleDeleteChannel(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	deleted, err := s.Store.DeleteChannel(c.Request.Context(), currentUser(c).ID, id)
+	deleted, err := s.Store.ForUser(currentUser(c).ID).DeleteChannel(c.Request.Context(), id)
 	if err != nil {
 		c.Error(err)
 		s.fail(c, http.StatusInternalServerError, "删除渠道失败")
@@ -589,13 +628,11 @@ func (s *Server) handleDeleteChannel(c *gin.Context) {
 
 // handleTestChannel 渠道连通性测试（线路×路径矩阵，FR-C2）
 func (s *Server) handleTestChannel(c *gin.Context) {
-	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var ch store.Channel
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&ch).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "渠道不存在")
+	ch, ok := s.loadOwnChannel(c)
+	if !ok {
 		return
 	}
-	results, err := s.Probe.ProbeChannel(&ch)
+	results, err := s.Probe.ProbeChannel(ch)
 	if err != nil {
 		s.fail(c, http.StatusBadRequest, err.Error())
 		return
@@ -605,18 +642,31 @@ func (s *Server) handleTestChannel(c *gin.Context) {
 
 // handleTestKeys 逐密钥测试（FR-K6）
 func (s *Server) handleTestKeys(c *gin.Context) {
-	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var ch store.Channel
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&ch).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "渠道不存在")
+	ch, ok := s.loadOwnChannel(c)
+	if !ok {
 		return
 	}
-	results, err := s.Probe.ProbeKeys(&ch)
+	results, err := s.Probe.ProbeKeys(ch)
 	if err != nil {
 		s.fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	s.ok(c, gin.H{"results": results})
+}
+
+// loadOwnChannel 提取本人渠道（测试按钮等入口共用）；不存在或跨租户统一 404
+func (s *Server) loadOwnChannel(c *gin.Context) (*store.Channel, bool) {
+	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
+	ch, err := s.Store.ForUser(currentUser(c).ID).GetChannel(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "渠道不存在")
+			return nil, false
+		}
+		s.fail(c, http.StatusInternalServerError, "查询失败")
+		return nil, false
+	}
+	return ch, true
 }
 
 // ---------- 模板（用户侧只读）----------
@@ -670,8 +720,11 @@ func tokenDTO(t *store.Token) gin.H {
 }
 
 func (s *Server) handleListTokens(c *gin.Context) {
-	var tokens []store.Token
-	s.Store.DB().Where("user_id = ? ORDER BY id DESC", currentUser(c).ID).Find(&tokens)
+	tokens, err := s.Store.ForUser(currentUser(c).ID).ListTokens()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "查询失败")
+		return
+	}
 	out := make([]gin.H, 0, len(tokens))
 	for i := range tokens {
 		out = append(out, tokenDTO(&tokens[i]))
@@ -708,14 +761,9 @@ func (s *Server) handleCreateToken(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "限定渠道数量过多（≤20）")
 		return
 	}
-	if len(filter) > 0 {
-		var count int64
-		s.Store.DB().Model(&store.Channel{}).
-			Where("user_id = ? AND id IN ?", currentUser(c).ID, filter).Count(&count)
-		if count != int64(len(filter)) {
-			s.fail(c, http.StatusBadRequest, "包含不存在或不属于你的渠道")
-			return
-		}
+	if err := s.Store.ForUser(currentUser(c).ID).OwnChannelIDs(filter); err != nil {
+		s.fail(c, http.StatusBadRequest, "包含不存在或不属于你的渠道")
+		return
 	}
 	plaintext, err := crypto.GenerateGatewayToken()
 	if err != nil {
@@ -732,8 +780,9 @@ func (s *Server) handleCreateToken(c *gin.Context) {
 	if len(filter) > 0 {
 		restricted = 1
 	}
+	// 归属由租户入口强制覆写（CreateToken）
 	t := store.Token{
-		UserID: currentUser(c).ID, Name: trimOrEmpty(req.Name),
+		Name:   trimOrEmpty(req.Name),
 		KeyEnc: enc, KeyPrefix: plaintext[:16], KeyHash: crypto.HashToken(plaintext),
 		ChannelIDsJSON: string(mustJSONStr(filter)), ChannelOrderJSON: string(mustJSONStr(filter)),
 		Restricted: restricted, CreatedAt: time.Now().Unix(),
@@ -742,7 +791,7 @@ func (s *Server) handleCreateToken(c *gin.Context) {
 		t.ModelScope = &req.ModelScope
 	}
 	t.ExpiresAt = req.ExpiresAt
-	if err := s.Store.DB().Create(&t).Error; err != nil {
+	if err := s.Store.ForUser(currentUser(c).ID).CreateToken(&t); err != nil {
 		s.fail(c, http.StatusInternalServerError, "创建失败")
 		return
 	}
@@ -752,15 +801,13 @@ func (s *Server) handleCreateToken(c *gin.Context) {
 // handleRevokeToken 吊销令牌（保留记录可回看，立即失效）
 func (s *Server) handleRevokeToken(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	res := s.Store.DB().Model(&store.Token{}).
-		Where("id = ? AND user_id = ?", id, currentUser(c).ID).
-		Update("revoked", 1)
-	if res.Error != nil {
+	err := s.Store.ForUser(currentUser(c).ID).UpdateToken(id, map[string]any{"revoked": 1})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "令牌不存在")
+			return
+		}
 		s.fail(c, http.StatusInternalServerError, "吊销失败")
-		return
-	}
-	if res.RowsAffected == 0 {
-		s.fail(c, http.StatusNotFound, "令牌不存在")
 		return
 	}
 	s.ok(c, gin.H{})
@@ -769,13 +816,12 @@ func (s *Server) handleRevokeToken(c *gin.Context) {
 // handleDeleteToken 删除令牌记录（吊销后清理；记录删除后令牌自然失效）
 func (s *Server) handleDeleteToken(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	res := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).Delete(&store.Token{})
-	if res.Error != nil {
+	if err := s.Store.ForUser(currentUser(c).ID).DeleteToken(id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "令牌不存在")
+			return
+		}
 		s.fail(c, http.StatusInternalServerError, "删除失败")
-		return
-	}
-	if res.RowsAffected == 0 {
-		s.fail(c, http.StatusNotFound, "令牌不存在")
 		return
 	}
 	s.ok(c, gin.H{})
@@ -786,9 +832,14 @@ func (s *Server) handleDeleteToken(c *gin.Context) {
 // 不再改变顺序）
 func (s *Server) handleUpdateToken(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var t store.Token
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&t).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "令牌不存在")
+	tt := s.Store.ForUser(currentUser(c).ID)
+	t, err := tt.GetToken(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "令牌不存在")
+			return
+		}
+		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
 	}
 	var req struct {
@@ -813,13 +864,7 @@ func (s *Server) handleUpdateToken(c *gin.Context) {
 		return uniq
 	}
 	ownsAll := func(uniq []int64) bool {
-		if len(uniq) == 0 {
-			return true
-		}
-		var count int64
-		s.Store.DB().Model(&store.Channel{}).
-			Where("user_id = ? AND id IN ?", currentUser(c).ID, uniq).Count(&count)
-		return count == int64(len(uniq))
+		return tt.OwnChannelIDs(uniq) == nil
 	}
 	updates := map[string]any{}
 	if req.Name != nil {
@@ -870,24 +915,30 @@ func (s *Server) handleUpdateToken(c *gin.Context) {
 		updates["restricted"] = *req.Restricted
 	}
 	if len(updates) > 0 {
-		if err := s.Store.DB().Model(&t).Updates(updates).Error; err != nil {
+		if err := tt.UpdateToken(t.ID, updates); err != nil {
 			s.fail(c, http.StatusInternalServerError, "更新失败")
 			return
 		}
-		if err := s.Store.DB().Where("id = ?", t.ID).First(&t).Error; err != nil {
+		fresh, err := tt.GetToken(t.ID)
+		if err != nil {
 			s.fail(c, http.StatusInternalServerError, "读取更新结果失败")
 			return
 		}
+		t = fresh
 	}
-	s.ok(c, gin.H{"token": tokenDTO(&t)})
+	s.ok(c, gin.H{"token": tokenDTO(t)})
 }
 
 // handleRevealToken 返回令牌所有者保存的完整令牌。
 func (s *Server) handleRevealToken(c *gin.Context) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	var t store.Token
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", id, currentUser(c).ID).First(&t).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "令牌不存在")
+	t, err := s.Store.ForUser(currentUser(c).ID).GetToken(id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "令牌不存在")
+			return
+		}
+		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
 	}
 	plaintext, err := crypto.Decrypt(s.Secret, "token", t.KeyEnc)
@@ -899,20 +950,6 @@ func (s *Server) handleRevealToken(c *gin.Context) {
 }
 
 // ---------- 辅助 ----------
-
-// keyKinds 查密钥类型（id → kind）；调用方已校验归属
-func (s *Server) keyKinds(keyIDs []int64) map[int64]string {
-	kinds := map[int64]string{}
-	if len(keyIDs) == 0 {
-		return kinds
-	}
-	var keys []store.Key
-	s.Store.DB().Select("id, kind").Where("id IN ?", keyIDs).Find(&keys)
-	for _, k := range keys {
-		kinds[k.ID] = k.Kind
-	}
-	return kinds
-}
 
 // validateKeyBinding 渠道密钥绑定校验：OAuth 账号令牌（注册表内的账号登录型
 // 密钥）可操作整个账号，绑到第三方上游即外泄——含 OAuth 密钥的渠道全部线路
@@ -937,21 +974,6 @@ func (s *Server) validateKeyBinding(kinds map[int64]string, baseURLs []string) s
 		}
 	}
 	return ""
-}
-
-func (s *Server) ownsKeys(userID int64, keyIDs []int64) bool {
-	if len(keyIDs) == 0 {
-		return false
-	}
-	var count int64
-	s.Store.DB().Model(&store.Key{}).Where("user_id = ? AND id IN ?", userID, keyIDs).Count(&count)
-	return count == int64(len(keyIDs))
-}
-
-func (s *Server) clearOtherDefaults(userID, keepID int64) {
-	s.Store.DB().Model(&store.Channel{}).
-		Where("user_id = ? AND id != ? AND is_default = 1", userID, keepID).
-		Update("is_default", 0)
 }
 
 func channelDTO(ch *store.Channel) gin.H {

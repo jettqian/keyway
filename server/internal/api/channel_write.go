@@ -64,8 +64,9 @@ type channelWriteOptions struct {
 //	② validatePersonalProxy 个人代理地址校验
 //	③ validateProxyOnly 仅代理策略校验——hasPersonalProxy 口径按模式统一：
 //	   创建/导入 = 新地址非空；编辑 = 新地址非空或已有个人代理
-//	④ 密钥归属校验（创建/编辑按库校验 ownsKeys；导入按名称重映射自本人
-//	   密钥集合，天然归属成立，跳过）
+//	④ 密钥归属与类型校验（创建/编辑合并为租户 OwnKeyKinds 一次完成：任一
+//	   密钥不属于本人即拒绝并返回 id → kind 映射；导入按名称重映射自本人
+//	   密钥集合，天然归属成立，跳过查库）
 //	⑤ validateKeyBinding 密钥绑定校验（OAuth 账号密钥线路限制与混绑禁止；
 //	   创建/编辑按库查类型，导入注入事务内类型映射）
 //	⑥ applyChannelInput 字段规范化与 JSON 序列化应用（含个人代理加密）
@@ -86,12 +87,14 @@ func (s *Server) validateAndApplyChannelWrite(ch *store.Channel, in *channelInpu
 	if msg := validateProxyOnly(in.ProxyPolicy, hasPersonalProxy, in.AllowPublicProxy); msg != "" {
 		return msg, nil
 	}
-	if opt.mode != channelWriteImport && len(in.KeyIDs) > 0 && !s.ownsKeys(ch.UserID, in.KeyIDs) {
-		return "包含不属于你的密钥", nil
-	}
 	kinds := opt.keyKinds
 	if opt.mode != channelWriteImport {
-		kinds = s.keyKinds(in.KeyIDs)
+		// 创建/编辑：归属校验与类型查询合并为租户内一次完成
+		owned, err := s.Store.ForUser(ch.UserID).OwnKeyKinds(in.KeyIDs)
+		if err != nil {
+			return "包含不属于你的密钥", nil
+		}
+		kinds = owned
 	}
 	if msg := s.validateKeyBinding(kinds, nonEmpty(in.BaseURLs)); msg != "" {
 		return msg, nil

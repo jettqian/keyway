@@ -77,7 +77,11 @@ func (s *Server) handleLogs(c *gin.Context) {
 		return
 	}
 	// 渠道名映射
-	names := s.channelNames(u.ID)
+	names, err := s.Store.ForUser(u.ID).ChannelNames()
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "查询渠道失败")
+		return
+	}
 	out := make([]gin.H, 0, len(logs))
 	for i := range logs {
 		l := &logs[i]
@@ -177,12 +181,15 @@ func (s *Server) linksResponse(userID *int64, since, until int64) ([]usage.LinkS
 	if err != nil {
 		return nil, err
 	}
+	// 渠道与熔断可见性：用户视角走租户隔离入口；管理端（userID nil）保持
+	// 全局视角
 	var chans []store.Channel
-	q := s.Store.DB()
 	if userID != nil {
-		q = q.Where("user_id = ?", *userID)
+		chans, err = s.Store.ForUser(*userID).ListChannels()
+	} else {
+		err = s.Store.DB().Find(&chans).Error
 	}
-	if err := q.Find(&chans).Error; err != nil {
+	if err != nil {
 		return nil, err
 	}
 	chByID := make(map[int64]*store.Channel, len(chans))
@@ -206,12 +213,18 @@ func (s *Server) linksResponse(userID *int64, since, until int64) ([]usage.LinkS
 		m  string
 	}
 	brkBy := map[bkKey]*store.BreakerState{}
-	if len(ids) > 0 {
-		var rows []store.BreakerState
-		s.Store.DB().Where("channel_id IN ?", ids).Find(&rows)
-		for i := range rows {
-			brkBy[bkKey{rows[i].ChannelID, rows[i].Model}] = &rows[i]
+	var rows []store.BreakerState
+	if userID != nil {
+		if rows, err = s.Store.ForUser(*userID).ListBreakerStates(); err != nil {
+			return nil, err
 		}
+	} else if len(ids) > 0 {
+		if err = s.Store.DB().Where("channel_id IN ?", ids).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+	}
+	for i := range rows {
+		brkBy[bkKey{rows[i].ChannelID, rows[i].Model}] = &rows[i]
 	}
 	snap := func(b *store.BreakerState) *usage.LinkBreaker {
 		if b == nil {
@@ -833,16 +846,6 @@ func mustSetting(st *store.Store, key string) string {
 }
 
 // ---------- 辅助 ----------
-
-func (s *Server) channelNames(userID int64) map[int64]string {
-	var chans []store.Channel
-	s.Store.DB().Where("user_id = ?", userID).Find(&chans)
-	out := map[int64]string{}
-	for i := range chans {
-		out[chans[i].ID] = chans[i].Name
-	}
-	return out
-}
 
 func queryInt(c *gin.Context, key string, def int) int {
 	if v := c.Query(key); v != "" {

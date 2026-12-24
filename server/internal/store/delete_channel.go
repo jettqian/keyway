@@ -11,8 +11,17 @@ import (
 
 // DeleteChannel 在同一事务中移除渠道及令牌引用，保留 restricted，避免清空后扩大路由范围。
 func (s *Store) DeleteChannel(ctx context.Context, userID, id int64) (bool, error) {
+	return deleteChannel(ctx, s.db, userID, id)
+}
+
+// DeleteChannel 租户内删除渠道（级联清理令牌引用；不存在或跨租户返回 false）
+func (t *Tenant) DeleteChannel(ctx context.Context, id int64) (bool, error) {
+	return deleteChannel(ctx, t.db, t.userID, id)
+}
+
+func deleteChannel(ctx context.Context, db *gorm.DB, userID, id int64) (bool, error) {
 	var deleted bool
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		res := tx.Where("id = ? AND user_id = ?", id, userID).Delete(&Channel{})
 		if res.Error != nil {
 			return fmt.Errorf("删除渠道 %d: %w", id, res.Error)

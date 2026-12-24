@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -13,21 +14,20 @@ import (
 // handleListBreakers GET /api/breakers：本人渠道的熔断状态列表（渠道名关联）。
 // 只返回熔断中的行（无行 = 关闭）
 func (s *Server) handleListBreakers(c *gin.Context) {
-	var chans []store.Channel
-	if err := s.Store.DB().Where("user_id = ?", currentUser(c).ID).Find(&chans).Error; err != nil {
+	tt := s.Store.ForUser(currentUser(c).ID)
+	chans, err := tt.ListChannels()
+	if err != nil {
 		s.fail(c, http.StatusInternalServerError, "查询渠道失败")
 		return
 	}
-	ids := make([]int64, 0, len(chans))
 	nameByID := make(map[int64]string, len(chans))
 	for i := range chans {
-		ids = append(ids, chans[i].ID)
 		nameByID[chans[i].ID] = chans[i].Name
 	}
 	out := []gin.H{}
-	if len(ids) > 0 {
-		var rows []store.BreakerState
-		if err := s.Store.DB().Where("channel_id IN ?", ids).Order("channel_id, model").Find(&rows).Error; err != nil {
+	if len(chans) > 0 {
+		rows, err := tt.ListBreakerStates()
+		if err != nil {
 			s.fail(c, http.StatusInternalServerError, "查询熔断状态失败")
 			return
 		}
@@ -60,9 +60,13 @@ func (s *Server) handleResetBreaker(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "channelId 不能为空")
 		return
 	}
-	var ch store.Channel
-	if err := s.Store.DB().Where("id = ? AND user_id = ?", req.ChannelID, currentUser(c).ID).First(&ch).Error; err != nil {
-		s.fail(c, http.StatusNotFound, "渠道不存在")
+	_, err := s.Store.ForUser(currentUser(c).ID).GetChannel(req.ChannelID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.fail(c, http.StatusNotFound, "渠道不存在")
+			return
+		}
+		s.fail(c, http.StatusInternalServerError, "查询渠道失败")
 		return
 	}
 	s.Breaker.Reset(req.ChannelID, trimOrEmpty(req.Model))
