@@ -4,6 +4,7 @@ package summary
 import (
 	"context"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"keyway/internal/fxrate"
 	"keyway/internal/pricing"
 	"keyway/internal/store"
+	"keyway/internal/usage"
 )
 
 type Summary struct {
@@ -159,6 +161,16 @@ func bare(name string) string {
 	return name[strings.LastIndexByte(name, '/')+1:]
 }
 
+// roundCents 人民币折算（与 SQL ROUND(x, 2) 同口径的四舍五入到分）：
+// 先按毫厘（千分之一）取整消除浮点/FMA 误差，再舍到分
+func roundCents(usd, rate float64) float64 {
+	return math.Round(math.Round(usd*rate*1000)/10) / 100
+}
+
+// readPrices 填充公开模型价目：价目解析统一走 usage.PriceCatalog 深接口
+// （与计费/目录展示同一条「模型名 → 价目」解析链——目录关联价优先 → 入站
+// 模型名，候选名按精确 → bare → 同 bare 后缀回退），此处仅保留公开侧特有
+// 的口径：USD 价目、价目名脱敏与人民币折算
 func (ms models) readPrices(db *gorm.DB, rate float64) error {
 	var catalog []store.CatalogModel
 	if err := db.Select("name, pricing_model").Where("enabled = 1").Find(&catalog).Error; err != nil {
@@ -169,49 +181,29 @@ func (ms models) readPrices(db *gorm.DB, rate float64) error {
 			m.PricingModel = c.PricingModel
 		}
 	}
-	type price struct {
-		store.ModelPricing
-		InCNY, OutCNY float64
-	}
-	var prices []price
-	if err := db.Model(&store.ModelPricing{}).
-		Select("model, input_per_m, cached_input_per_m, output_per_m, currency, source, ROUND(input_per_m * ?, 2) AS in_cny, ROUND(output_per_m * ?, 2) AS out_cny", rate, rate).
-		Where("currency = ?", "USD").Order("model").Scan(&prices).Error; err != nil {
-		return err
-	}
-	exact, suffix := map[string]*price{}, map[string]*price{}
-	for i := range prices {
-		p := &prices[i]
-		if !publicID(p.Model) {
+	cat := usage.BuildPriceCatalog(db, usage.PriceCatalogOptions{
+		Loose:            true, // 精确 → bare → 同 bare 后缀（目录模型 "b" 命中价目 "provider/b"）
+		AliasEnabledOnly: true, // 公开侧只解析启用目录的关联价
+		KeepPrice: func(p store.ModelPricing) bool {
+			return p.Currency == "USD" && publicID(p.Model) // 只折算 USD 价目并脱敏价目名
+		},
+	})
+	for _, m := range ms {
+		p, ok := cat.Lookup(m.Model, "")
+		if !ok {
 			continue
 		}
-		exact[p.Model] = p
-		if key := bare(p.Model); suffix[key] == nil {
-			suffix[key] = p
+		m.PricingModel, m.Currency = p.Model, p.Currency
+		switch p.Source {
+		case pricing.SrcLiteLLM, pricing.SrcModelsDev, pricing.SrcManual, pricing.SrcImport:
+			m.PriceSource = p.Source
 		}
-	}
-	for _, m := range ms {
-		// 目录关联优先，同名后缀冲突按完整价目名字典序选取。
-		for _, name := range []string{m.PricingModel, m.Model} {
-			p := exact[name]
-			if p == nil {
-				p = exact[bare(name)]
-			}
-			if p == nil {
-				p = suffix[bare(name)]
-			}
-			if p == nil {
-				continue
-			}
-			m.PricingModel, m.Currency = p.Model, p.Currency
-			switch p.Source {
-			case pricing.SrcLiteLLM, pricing.SrcModelsDev, pricing.SrcManual, pricing.SrcImport:
-				m.PriceSource = p.Source
-			}
-			m.InUSD1M, m.CachedUSD1M, m.OutUSD1M = &p.InputPerM, p.CachedInputPerM, &p.OutputPerM
-			m.InCNY1M, m.OutCNY1M = &p.InCNY, &p.OutCNY
-			break
-		}
+		in, out := p.InputPerM, p.OutputPerM
+		m.InUSD1M, m.CachedUSD1M, m.OutUSD1M = &in, p.CachedInputPerM, &out
+		// 与既有 SQL ROUND(x,2) 逐位同口径（四舍五入到分）：x*100 会因 FMA
+		// 丢位（如 0.75*7.1*100 = 532.4999…），先毫厘级取整再舍到分
+		inCNY, outCNY := roundCents(in, rate), roundCents(out, rate)
+		m.InCNY1M, m.OutCNY1M = &inCNY, &outCNY
 	}
 	return nil
 }

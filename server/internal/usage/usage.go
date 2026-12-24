@@ -94,7 +94,7 @@ func ComputeCost(db *gorm.DB, model, upstreamModel, pricingMode string, multipli
 		pricingMode = "usd"
 	}
 	snap := pricingSnapshot(db)
-	p, ok := snap.lookup(model, upstreamModel)
+	p, ok := snap.catalog.Lookup(model, upstreamModel)
 	if !ok {
 		return nil, nil
 	}
@@ -147,25 +147,15 @@ func applyPricing(p *store.ModelPricing, pricingMode string, multiplier, cnyRati
 // 快照不可变（读侧拿到引用后仅遍历），TTL 兜底 + 写路径显式失效双保险。
 var priceCaches sync.Map // *sql.DB → *priceSnapshot
 
+// priceSnapshot 计费口径快照：价目解析链（*PriceCatalog，与公开汇总/目录
+// 展示共享同一条「模型名 → 价目」解析链，见 price_lookup.go）+ 当前汇率
 type priceSnapshot struct {
-	table map[string]store.ModelPricing
-	alias map[string]string // 目录名 → 关联价目名（catalog_models.pricing_model，v1.5.64）
-	fx    float64
-	at    time.Time
+	catalog *PriceCatalog
+	fx      float64
+	at      time.Time
 }
 
 const priceCacheTTL = time.Minute
-
-// lookup 计价查价（v1.5.64 口径）：目录「关联价目」优先，其后上游模型名、入站模型名。
-// 只按关联计费——上游名/裸名条目仅在未关联或关联名未定价时兜底
-func (s *priceSnapshot) lookup(model, upstreamModel string) (store.ModelPricing, bool) {
-	if a := s.alias[model]; a != "" {
-		if p, ok := s.table[a]; ok {
-			return p, true
-		}
-	}
-	return lookupPricing(s.table, model, upstreamModel)
-}
 
 // pricingSnapshot 取价目/汇率/目录关联快照：命中且未过期直接用，否则全量重建
 func pricingSnapshot(db *gorm.DB) *priceSnapshot {
@@ -177,33 +167,11 @@ func pricingSnapshot(db *gorm.DB) *priceSnapshot {
 			}
 		}
 	}
-	var list []store.ModelPricing
-	db.Find(&list)
-	table := make(map[string]store.ModelPricing, len(list))
-	for i := range list {
-		table[list[i].Model] = list[i]
-	}
-	s := &priceSnapshot{table: table, alias: catalogAliases(db), fx: usdCNYRate(db), at: time.Now()}
+	s := &priceSnapshot{catalog: BuildPriceCatalog(db, PriceCatalogOptions{}), fx: usdCNYRate(db), at: time.Now()}
 	if key != nil {
 		priceCaches.Store(key, s)
 	}
 	return s
-}
-
-// catalogAliases 目录「关联价目」映射（目录名 → 关联价目名）；关联名为空或等于
-// 自身名的不产生别名（按名称直查）。计价只按关联（v1.5.64），不再受裸名条目影响
-func catalogAliases(db *gorm.DB) map[string]string {
-	var catalogs []store.CatalogModel
-	db.Select("name, pricing_model").Find(&catalogs)
-	alias := make(map[string]string, len(catalogs))
-	for i := range catalogs {
-		c := &catalogs[i]
-		if c.PricingModel == "" || c.PricingModel == c.Name {
-			continue
-		}
-		alias[c.Name] = c.PricingModel
-	}
-	return alias
 }
 
 // InvalidatePricingCache 价目或汇率写入后按库失效（管理端 CRUD / 远程同步 / 汇率更新）
@@ -218,23 +186,6 @@ func sqlDBOf(db *gorm.DB) *sql.DB {
 		return raw
 	}
 	return nil
-}
-
-// lookupPricing 与 ComputeCost 同口径取价：upstream 优先、回退入站名
-func lookupPricing(m map[string]store.ModelPricing, model, upstreamModel string) (store.ModelPricing, bool) {
-	name := upstreamModel
-	if name == "" {
-		name = model
-	}
-	if p, ok := m[name]; ok {
-		return p, true
-	}
-	if upstreamModel != "" {
-		if p, ok := m[model]; ok {
-			return p, true
-		}
-	}
-	return store.ModelPricing{}, false
 }
 
 // CurrentUsdCnyRate 当前生效的 USD→CNY 汇率（费用估算人民币折算展示用）；
@@ -566,7 +517,7 @@ func recomputeUnpricedCost(db *gorm.DB, base func() *gorm.DB, chParams map[int64
 	for i := range rows {
 		l := &rows[i]
 		model, upstream := derefStr(l.Model), derefStr(l.UpstreamModel)
-		p, ok := snap.lookup(model, upstream)
+		p, ok := snap.catalog.Lookup(model, upstream)
 		if !ok {
 			unpriced++
 			continue

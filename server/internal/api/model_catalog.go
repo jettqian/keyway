@@ -21,8 +21,9 @@ func catalogModelDTO(m *store.CatalogModel) gin.H {
 	}
 }
 
-// catalogModelDTOWithPricing 附带关联价目：按模型名精确匹配 model_pricing
-// （费用计算同口径：未命中时该模型费用记未定价）
+// catalogModelDTOWithPricing 附带关联价目：价目解析统一走 usage 深接口
+// （与计费同快照同口径——目录关联价优先，关联未定价回退模型名精确匹配；
+// 未命中时该模型费用记未定价）
 func catalogModelDTOWithPricing(m *store.CatalogModel, p *store.ModelPricing) gin.H {
 	dto := catalogModelDTO(m)
 	if p == nil {
@@ -36,29 +37,13 @@ func catalogModelDTOWithPricing(m *store.CatalogModel, p *store.ModelPricing) gi
 	return dto
 }
 
-// pricingMap 全量价目按模型名索引（目录页展示关联价用）
-func (s *Server) pricingMap() map[string]*store.ModelPricing {
-	var pricing []store.ModelPricing
-	s.Store.DB().Find(&pricing)
-	out := make(map[string]*store.ModelPricing, len(pricing))
-	for i := range pricing {
-		out[pricing[i].Model] = &pricing[i]
-	}
-	return out
-}
-
 // handleListCatalogModels 用户侧：启用的目录模型（点选数据源，只读；含关联单价）
 func (s *Server) handleListCatalogModels(c *gin.Context) {
 	var models []store.CatalogModel
 	s.Store.DB().Where("enabled = 1 ORDER BY name").Find(&models)
-	prices := s.pricingMap()
 	out := make([]gin.H, 0, len(models))
 	for i := range models {
-		priceModel := models[i].PricingModel
-		if priceModel == "" {
-			priceModel = models[i].Name
-		}
-		out = append(out, catalogModelDTOWithPricing(&models[i], prices[priceModel]))
+		out = append(out, catalogModelDTOWithPricing(&models[i], usage.LookupPrice(s.Store.DB(), models[i].Name, "")))
 	}
 	s.ok(c, gin.H{"models": out})
 }
@@ -66,14 +51,9 @@ func (s *Server) handleListCatalogModels(c *gin.Context) {
 func (s *Server) handleAdminListCatalogModels(c *gin.Context) {
 	var models []store.CatalogModel
 	s.Store.DB().Order("name").Find(&models)
-	prices := s.pricingMap()
 	out := make([]gin.H, 0, len(models))
 	for i := range models {
-		priceModel := models[i].PricingModel
-		if priceModel == "" {
-			priceModel = models[i].Name
-		}
-		out = append(out, catalogModelDTOWithPricing(&models[i], prices[priceModel]))
+		out = append(out, catalogModelDTOWithPricing(&models[i], usage.LookupPrice(s.Store.DB(), models[i].Name, "")))
 	}
 	s.ok(c, gin.H{"models": out})
 }

@@ -1,6 +1,26 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.94。**OAuth 账号密钥共享生命周期深模块与统一 Provider 注册表（B11+B12，纯重构）**：
+- 版本：v1.95。**模型价目 lookup 链单点化（C8，纯重构）**：计费（`usage.ComputeCost`）、
+  公开汇总（`summary.readPrices`）与目录展示（`api/model_catalog`）三处各自手写的
+  「模型名 → 价目」查找代码（计费 `priceSnapshot.lookup`/`lookupPricing`、汇总
+  exact/bare/suffix 三级索引 + 目录关联价两候选循环、目录展示 `pricingMap` +
+  PricingModel/Name 手动回退）收敛为唯一深接口 `usage.PriceCatalog`
+  （`price_lookup.go`：`BuildPriceCatalog(db, PriceCatalogOptions)` 构建，
+  `Lookup(model, upstreamModel)` 解析）。统一解析链优先级：**目录关联价目 →
+  上游模型名 → 入站模型名**（高优先级命中即返回，关联名未定价回退后续候选）；
+  单个候选名匹配规则经 `PriceCatalogOptions.Loose` 区分——计费与目录展示仅精确
+  匹配（保持既有计费口径不变），公开汇总启用宽松回退（精确 → bare 末段 →
+  同 bare 后缀，同 bare 冲突按完整价目名字典序取首项）；`AliasEnabledOnly`
+  供公开汇总只解析启用目录关联价（计费历来含停用目录）；`KeepPrice` 供公开
+  汇总过滤非 USD 行与不可公开价目名（脱敏）。三处消费方语义变化：计费与公开
+  汇总口径完全不变；目录展示改为与计费同快照同口径（`usage.LookupPrice`，
+  关联价未定价时回退模型名精确匹配——旧实现关联价未定价直接不展示，与计费
+  实际扣费口径不一致，现对齐）；公开汇总人民币折算改由 Go 侧 `roundCents`
+  （先毫厘级取整再舍到分）与既有 SQL `ROUND(x,2)` 逐位同口径（规避 `x*100`
+  的 FMA 丢位）。新增 `usage/price_lookup_test.go` 表驱动单测覆盖目录关联价
+  优先、上游/入站/别名回退、bare/后缀边界、收录过滤、目录启停与缺失价目，
+  及三处消费方一致性。
+  前版 v1.94。**OAuth 账号密钥共享生命周期深模块与统一 Provider 注册表（B11+B12，纯重构）**：
   ① **共享深模块 `internal/oauthkey`**：chatgpt / claude 两包此前各自维护一份高度
   重复的 OAuth 生命周期骨架（加密 Bundle 读写、待完成登录会话表与 TTL/GC、按 keyID
   的 singleflight 令牌刷新去重、刷新退避 / 软过期 / 失败状态持久化与密钥冷却联动、
@@ -1400,9 +1420,12 @@ new-api 的已知语义（仅参考行为，代码自研）。
 
 - 写日志时查 model_pricing（内存缓存，按库实例快照：价目+汇率+目录关联一次性载入；
   写路径——管理端 CRUD / 远程同步 / 汇率更新——显式失效，另设 60s TTL 兜底）。
-  查价优先级（v1.5.64）：**目录关联价目 → `upstream_model`（映射后）→ 入站 model**——
-  `priceSnapshot.lookup` 先按 `alias[入站名]` 取关联名条目（关联名未定价才回退），
-  目录关联缺失时上游名/入站名直查
+  查价统一走唯一解析链 `usage.PriceCatalog.Lookup`（v1.95 起计费/公开汇总/目录
+  展示三处共同消费，构建选项按消费方区分）：
+  **目录关联价目 → `upstream_model`（映射后）→ 入站 model**——先按
+  `alias[入站名]` 取关联名条目（关联名未定价才回退），目录关联缺失时上游名/
+  入站名直查；计费与目录展示仅精确匹配，公开汇总对每个候选名依次尝试完整名、
+  bare 裸名、同 bare 后缀（同 bare 冲突按完整名字典序取首项）
 - 基础公式（token 归一化后，官方 USD 价）：
   ```
   base_input  = (prompt_tokens − cached_tokens − cache_write_tokens) ÷ 1M × input_per_m
@@ -1900,8 +1923,8 @@ warnings 清单 + 「刷新页面查看」。
 | `usd_cny_rate`、`usd_cny_rate_updated_at` | 仅取 settings 同名键。汇率缺失或无效时此接口回退 7.0，不改变计费配置。更新时间仅接受 RFC3339，缺省为空串。 |
 | `window_days`、`generated_at` | 用量天数、生成时刻（Unix 秒），时间范围含两端，排除未来日志。 |
 | `models[].model` | 启用目录、启用渠道的 models_json、窗口内 logs.model 三者并集，按名称升序。 |
-| `pricing_model`、`currency`、`price_source` | 先查启用目录关联价目，再查模型本名。各自依次尝试完整名、去掉提供方前缀的裸名、同裸名的 provider/model。多个后缀命中时按完整名字典序取首项。返回命中价目名，未命中保留安全的目录关联名或空串。币种仅接受 USD，来源限 manual、import、LiteLLM、models.dev。 |
-| `in_usd_1m`、`cached_usd_1m`、`out_usd_1m`、`in_cny_1m`、`out_cny_1m` | 每百万 token 价，缓存读返回价目原值，缺失单价为 null。输入和输出乘当前汇率，用 SQLite ROUND 保留两位小数。 |
+| `pricing_model`、`currency`、`price_source` | 价目解析统一走 `usage.PriceCatalog`（v1.95 起与计费/目录展示同一条链）：先启用目录关联价目，再模型本名；候选名依次尝试完整名、去掉提供方前缀的裸名、同裸名的 provider/model，多个后缀命中时按完整名字典序取首项。返回命中价目名，未命中保留安全的目录关联名或空串。币种仅接受 USD，来源限 manual、import、LiteLLM、models.dev。 |
+| `in_usd_1m`、`cached_usd_1m`、`out_usd_1m`、`in_cny_1m`、`out_cny_1m` | 每百万 token 价，缓存读返回价目原值，缺失单价为 null。输入和输出乘当前汇率，Go 侧 `roundCents` 四舍五入保留两位小数（与 SQL ROUND 逐位同口径）。 |
 | `req_count`、`ok_count`、`cost_usd`、`avg_ttft_ms` | 按上游尝试计数。2xx/3xx 且无错误摘要才算成功。输入和输出费用按日志快照相加，缺失计零，总额四舍五入至四位小数。成功尝试的非空 ttft_ms 取均值，无样本为 null。 |
 | `channels_total`、`channels_healthy`、`available`、`unavail_reason` | 按启用渠道去重计数，健康数大于 0 即可用，可用时原因为空串。 |
 | `agent_channels` | 按模型裸名匹配 claude（claude-*）、opencode（deepseek-*、glm-*、kimi-*）、agy（gemini-4-*）。每项含 available、healthy_models（按名称升序，空数组代表无可用模型）、reason。 |
