@@ -12,10 +12,9 @@ import (
 
 	"keyway/internal/auth"
 	"keyway/internal/breaker"
-	"keyway/internal/chatgpt"
-	"keyway/internal/claude"
 	"keyway/internal/config"
 	"keyway/internal/httpx"
+	"keyway/internal/oauthkey"
 	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/proxyman"
@@ -34,19 +33,21 @@ type Server struct {
 	PM      *proxyman.Manager
 	Cfg     config.Config
 	Breaker *breaker.Engine
-	Probe   *probe.Engine    // 按需线路预热（line_stats 缺失/过期时异步补测）
-	ChatGPT *chatgpt.Manager // ChatGPT 账号令牌管理（kind=chatgpt 密钥取有效 access_token，v1.5.81）
-	Claude  *claude.Manager  // Claude 账号令牌管理（kind=claude 密钥取有效 access_token）
-	Privacy *privacy.Engine  // 三层隐私保护引擎（L1 头白名单 / L2 元数据与环境清洗 / L3 内容脱敏与流式还原）
+	Probe   *probe.Engine      // 按需线路预热（line_stats 缺失/过期时异步补测）
+	OAuth   *oauthkey.Registry // OAuth 账号密钥供应商注册表（chatgpt / claude 按需注册，v1.6.0）
+	Privacy *privacy.Engine    // 三层隐私保护引擎（L1 头白名单 / L2 元数据与环境清洗 / L3 内容脱敏与流式还原）
 
 	pool httpx.Pool
 	rr   map[int64]int64 // round_robin 渠道计数
 	rrMu sync.Mutex
 }
 
-func NewServer(st *store.Store, secret string, a *auth.Service, r *routing.Service, w *usage.Writer, pm *proxyman.Manager, cfg config.Config, bk *breaker.Engine, pb *probe.Engine, cg *chatgpt.Manager, cl *claude.Manager, pv *privacy.Engine) *Server {
+func NewServer(st *store.Store, secret string, a *auth.Service, r *routing.Service, w *usage.Writer, pm *proxyman.Manager, cfg config.Config, bk *breaker.Engine, pb *probe.Engine, oauth *oauthkey.Registry, pv *privacy.Engine) *Server {
+	if oauth == nil {
+		oauth = oauthkey.NewRegistry() // 未注册任何供应商：所有密钥按常规 API 密钥处理
+	}
 	return &Server{
-		Store: st, Secret: secret, Auth: a, Routing: r, Logs: w, PM: pm, Cfg: cfg, Breaker: bk, Probe: pb, ChatGPT: cg, Claude: cl, Privacy: pv,
+		Store: st, Secret: secret, Auth: a, Routing: r, Logs: w, PM: pm, Cfg: cfg, Breaker: bk, Probe: pb, OAuth: oauth, Privacy: pv,
 		pool: *httpx.NewPool(cfg.ResponseHeaderTimeoutSec),
 		rr:   map[int64]int64{},
 	}
@@ -77,44 +78,32 @@ func filterKeyKinds(rcs []*routing.ResolvedChannel, exclude func(ch *store.Chann
 	return out
 }
 
-// withoutChatGPTKeys 剔除 chatgpt 密钥（ChatGPT 后端 responses-only）
-func withoutChatGPTKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
+// filterUnsupportedKeys 按出站协议剔除不兼容的 OAuth 账号密钥（常规 API 密钥不受
+// 影响），剔除后无密钥的渠道整体去掉。proto 取端点的出站协议标记
+// （oauthkey.Proto*；核心管线为实际出站协议）。新增供应商零改动：兼容性由
+// Provider.SupportsProtocol 声明
+func (s *Server) filterUnsupportedKeys(rcs []*routing.ResolvedChannel, proto string) []*routing.ResolvedChannel {
 	return filterKeyKinds(rcs, func(_ *store.Channel, k *store.Key) bool {
-		return k.Kind == store.KeyKindChatGPT
+		if !s.OAuth.IsOAuthKind(k.Kind) {
+			return false // 常规 API 密钥：不做剔除
+		}
+		return !s.OAuth.Supports(k.Kind, proto)
 	})
 }
 
-// withoutClaudeKeys 剔除 claude 密钥（Anthropic 官方后端仅服务 Anthropic Messages 协议）
-func withoutClaudeKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
-	return filterKeyKinds(rcs, func(_ *store.Channel, k *store.Key) bool {
-		return k.Kind == store.KeyKindClaude
-	})
-}
-
-// withoutOAuthKeys 剔除所有 OAuth 账号密钥（仅服务常规 API 密钥的端点使用）
-func withoutOAuthKeys(rcs []*routing.ResolvedChannel) []*routing.ResolvedChannel {
-	return filterKeyKinds(rcs, func(_ *store.Channel, k *store.Key) bool {
-		return store.IsOAuthKey(k.Kind)
-	})
-}
-
-// filterForRelay 按入站协议与渠道出站协议过滤不兼容的 OAuth 密钥：
-//   - chatgpt 密钥只服务 /responses，核心管线全部剔除；
-//   - claude 密钥只服务出站协议为 anthropic 的请求（anthropic 入站直透或 convert→anthropic；
-//     openai 入站仅当渠道为 convert→anthropic 时可用）
-func filterForRelay(rcs []*routing.ResolvedChannel, inbound string) []*routing.ResolvedChannel {
+// filterForRelay 按入站协议与渠道出站协议过滤不兼容的 OAuth 账号密钥
+// （chatgpt 密钥仅服务 /responses，claude 密钥仅服务 anthropic 出站；均由
+// Provider.SupportsProtocol 声明，openai 入站仅当渠道为 convert→anthropic 时可用）
+func (s *Server) filterForRelay(rcs []*routing.ResolvedChannel, inbound string) []*routing.ResolvedChannel {
 	return filterKeyKinds(rcs, func(ch *store.Channel, k *store.Key) bool {
-		if k.Kind == store.KeyKindChatGPT {
-			return true
+		if !s.OAuth.IsOAuthKind(k.Kind) {
+			return false
 		}
-		if k.Kind == store.KeyKindClaude {
-			outbound := inbound
-			if ch.ForwardMode == "convert" && ch.Type != "" {
-				outbound = ch.Type
-			}
-			return outbound != "anthropic"
+		outbound := inbound
+		if ch.ForwardMode == "convert" && ch.Type != "" {
+			outbound = ch.Type
 		}
-		return false
+		return !s.OAuth.Supports(k.Kind, outbound)
 	})
 }
 

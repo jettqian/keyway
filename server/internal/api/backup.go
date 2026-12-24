@@ -118,9 +118,9 @@ func (s *Server) handleConfigExport(c *gin.Context) {
 		k := &keys[i]
 		keyNameByID[k.ID] = k.Name
 		ek := configExportKey{Name: k.Name, Note: k.Note, Status: k.Status, Kind: k.Kind}
-		// OAuth 账号令牌（chatgpt / claude）不随完整导出外带：两个实例持有同一组令牌会轮流轮换
+		// OAuth 账号令牌（注册表内各供应商）不随完整导出外带：两个实例持有同一组令牌会轮流轮换
 		// refresh_token，必有一方失效；目标实例需重新登录
-		if secrets && !store.IsOAuthKey(k.Kind) {
+		if secrets && !s.OAuth.IsOAuthKind(k.Kind) {
 			if plain, err := crypto.Decrypt(s.Secret, crypto.PurposeKey, k.ValueEnc); err == nil {
 				ek.Value = string(plain)
 			}
@@ -312,8 +312,9 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 			res.KeysReused++ // 同名复用，不覆盖现有值
 			continue
 		}
-		if store.IsOAuthKey(keyKindOrAPI(ek.Kind)) {
-			// OAuth 账号密钥（chatgpt / claude）不按令牌导入（同一组令牌被两个实例轮换必有一方失效）
+		kind := keyKindOrAPI(ek.Kind)
+		if s.OAuth.IsOAuthKind(kind) {
+			// OAuth 账号密钥（注册表内各供应商）不按令牌导入（同一组令牌被两个实例轮换必有一方失效）
 			res.KeysChatGPTSkipped++
 			continue
 		}
@@ -422,7 +423,7 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 		for _, id := range keyIDs {
 			kinds[id] = keyKindByID[id]
 		}
-		if msg := validateKeyBinding(kinds, nonEmpty(ci.BaseURLs)); msg != "" {
+		if msg := s.validateKeyBinding(kinds, nonEmpty(ci.BaseURLs)); msg != "" {
 			res.ChannelsSkipped++
 			res.warn("渠道「%s」校验失败已跳过：%s", name, msg)
 			continue

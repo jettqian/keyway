@@ -108,12 +108,10 @@ func TestStartAndCompleteLogin(t *testing.T) {
 	if !strings.Contains(authURL, "code=true") || !strings.Contains(authURL, oauthClientID) {
 		t.Fatalf("授权链接参数不完整: %s", authURL)
 	}
-	m.mu.Lock()
 	var state string
-	for s := range m.pending {
+	for s := range m.pending.Snapshot() {
 		state = s
 	}
-	m.mu.Unlock()
 
 	// 跨用户尝试完成登录不应删掉原用户会话
 	if _, _, err := m.CompleteLogin(context.Background(), 6, "code-1#"+state, ""); err == nil {
@@ -181,9 +179,9 @@ func TestRefreshSingleflightAndBackoff(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			tok, err := m.EnsureFresh(context.Background(), k, nil)
-			if err != nil || tok != "sk-ant-oat01-rotated" {
-				t.Errorf("EnsureFresh 异常: tok=%q err=%v", tok, err)
+			cred, err := m.EnsureFresh(context.Background(), k, nil)
+			if err != nil || cred.AccessToken != "sk-ant-oat01-rotated" {
+				t.Errorf("EnsureFresh 异常: tok=%q err=%v", cred.AccessToken, err)
 			}
 		}()
 	}

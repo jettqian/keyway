@@ -1,6 +1,35 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.93。**隐私引擎 Fail-Closed 单点决策与请求头硬红线唯一权威定义（安全收敛）**：
+- 版本：v1.94。**OAuth 账号密钥共享生命周期深模块与统一 Provider 注册表（B11+B12，纯重构）**：
+  ① **共享深模块 `internal/oauthkey`**：chatgpt / claude 两包此前各自维护一份高度
+  重复的 OAuth 生命周期骨架（加密 Bundle 读写、待完成登录会话表与 TTL/GC、按 keyID
+  的 singleflight 令牌刷新去重、刷新退避 / 软过期 / 失败状态持久化与密钥冷却联动、
+  EnsureFresh 与 401 强制刷新自愈、后端 URL 白名单校验），现沉淀为统一深模块——
+  `Lifecycle`（刷新协调/退避/冷却/软过期/EnsureFresh/ForceRefresh/RefreshNow 主流程，
+  供应商差异经 `Refresher.RefreshToken` 回调注入）、`SessionStore[T]`（泛型待完成
+  会话存储：TTL 清理、单用户与全局上限淘汰、一次性消费与跨用户校验原语）、
+  统一 `Bundle`（两家字段超集，chatgpt/claude 包内为类型别名，存量 value_enc
+  解密兼容）。`chatgpt` / `claude` 瘦身为薄 Provider 适配层，仅保留协议特异部分
+  （ChatGPT：Device Code + JWT 解析 + `chatgpt-account-id` + `PrepareRequest` +
+  `UsageLimitReset` + `/codex/responses` 端点；Claude：远程授权码 PKCE + profile
+  补齐 + `anthropic-beta`/Bearer 头）；
+  ② **统一 Provider 接口与 Registry（消除跨包按 kind 分支泄漏）**：
+  `oauthkey.Provider`（`Kind` / `DisplayName` / `IsBackendURL` / `BackendHint` /
+  `ErrNotBackendURL` / `SupportsProtocol` / `ProbeShapes` / `EnsureFresh` /
+  `ForceRefresh` / `RefreshNowWithClient` / `ApplyHeaders` / `PrepareRequest` /
+  `AdjustEndpoint` / `UsageLimitReset` / `InspectMeta`）按 `key.Kind` 注册进
+  `oauthkey.Registry`，relay（候选过滤 `filterUnsupportedKeys`/`filterForRelay`、
+  出站头与 401 自愈、429 冷却解析）、probe（令牌解析、探测形态、出站头、端点拼接）、
+  api（密钥列表展示、手动刷新、渠道绑定校验、导出导入令牌不迁移）全部经注册表
+  统一分发，`relay`/`probe` 不再 import `chatgpt`/`claude` 包、不再出现
+  `if kind == KeyKindChatGPT ... else if kind == KeyKindClaude` 散落分支
+  （api 仅保留两个具体登录流 HTTP 路由入口）；新增第三个 OAuth 账号密钥供应商
+  只需实现 Provider 并在启动装配处 `Register` 一行，无需修改 relay/probe/api。
+  既有行为全部保持：`EnsureFresh`/`ForceRefresh` 返回统一 `Credential`（chatgpt
+  Manager 的 `RefreshNow(ctx, key)` 两参签名保留）；新增
+  `internal/oauthkey` 表驱动单测覆盖 singleflight 并发合并、退避与软过期保护、
+  401 强制刷新自愈、pending 会话过期清理与上限淘汰、Registry 分发与不支持 kind。
+  前版 v1.93（对应 PRD v1.5.98）。**隐私引擎 Fail-Closed 单点决策与请求头硬红线唯一权威定义（安全收敛）**：
   ① **Fail-Closed 决策单点化**：`privacy.Engine` 的「策略编译失败 / block 命中」决策收拢为
   单一口径——L1 `FilterHeaders` 此前在 `getCompiled` 失败时静默回落默认策略并放行（安全
   缺口），现改为返回阻断错误（签名 `FilterHeaders(userID, dst, src) (stripped, error)`），
@@ -587,6 +616,9 @@ keyway/
 │       ├── api/             # /api console 处理器（按资源分文件）
 │       ├── relay/           # /v1 入口：openai.go / anthropic.go / models.go
 │       ├── convert/         # 转换器（见 §7）+ 金样本测试夹具
+│       ├── oauthkey/        # OAuth 账号密钥深模块：Lifecycle 刷新骨架 + SessionStore
+│       │                     #   会话表 + Provider 接口与 Registry（chatgpt/claude
+│       │                     #   供应商注册分发，v1.6.0/B11+B12）
 │       ├── routing/         # 渠道模型路由、attempt plan、失败切换、缓存失效
 │       ├── breaker/         # 渠道×模型熔断器（失败计数/探测·手动恢复）
 │       ├── probe/           # 按需线路预热 + 测试按钮矩阵（成功联动关闭熔断）
@@ -1583,6 +1615,12 @@ GET /oauth/feishu/callback?code&state
 Responses 端点，消耗 Plus 订阅额度（与 API 余额隔离）。**社区方案，违反 OpenAI
 ToS，有封号风险**——登录向导明示，用户自担。
 
+> v1.6.0 模块归属（B11+B12）：本节描述的令牌生命周期机制（待完成会话表、
+> 刷新/退避/软过期/401 自愈）自 v1.6.0 起沉淀在共享深模块 `internal/oauthkey`
+>（`Lifecycle` + `SessionStore[T]`，供应商差异经 `Refresher` 回调注入），
+> `internal/chatgpt` / `internal/claude` 为 `oauthkey.Provider` 薄适配层，
+> relay / probe / api 经 `oauthkey.Registry` 按 kind 统一分发（见 §10.6）。
+
 ```
 POST /api/keys/chatgpt/login/start
   1. 生成 PKCE（code_verifier 32B 随机 → S256 challenge）+ state（32B 随机）
@@ -1643,9 +1681,11 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
   与常规密钥混绑：两类密钥端点与请求体互不兼容）、配置导入（同一校验，防经导入
   复用本地同名 chatgpt 密钥绕过）、出站 `sendUpstream` / 逐密钥测试（存量违规数据
   兜底拒发）
-- **按密钥选形态**：responses 管线按 `a.key.Kind` 而非渠道决定端点拼接与请求体
-  规范化；chat/messages/completions 管线经 `withoutChatGPTKeys` 只用常规密钥，
-  剔除后未命中返回 404
+- **按密钥选形态**：responses 管线按 `a.key.Kind` 经 `oauthkey.Registry` 而非渠道
+  决定端点拼接与请求体规范化（声明支持 /responses 的 OAuth 供应商走其
+  `AdjustEndpoint`/`PrepareRequest`，v1.6.0）；chat/messages/completions 管线经
+  `filterUnsupportedKeys(ProtoOpenAIPassthrough)` 剔除全部 OAuth 账号密钥只用常规
+  密钥，剔除后未命中返回 404
 - **转发注入（仅功能必需项）**：`Authorization: Bearer <有效 access_token>` +
   `chatgpt-account-id: <account_id>` + Codex 协议头 `OpenAI-Beta:
   responses=experimental`、`originator: codex_cli_rs`（**仅客户端缺省时补齐**，
@@ -1710,6 +1750,44 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
   - `doRefresh` 刷新成功后重置 `RefreshedAt`（修复 7h 后每次请求重复刷新 Bug）；`ForceRefresh` 与
     `EnsureFresh` 遵守死令牌退避（仅控制台手动刷新无视退避，且手动刷新自动复用绑定渠道的首选代理）；
   - `probe.ProbeKeys` 改由 `pm.Paths` 取渠道首选路径，严格遵循 `proxy_only` 策略。
+
+### 10.6 OAuth 账号密钥深模块与 Provider 注册表（B11+B12，v1.6.0）
+
+`internal/oauthkey` 为全部 OAuth 账号密钥（chatgpt / claude / 未来供应商）的
+统一抽象层，两个子问题一并解决：
+
+**① 生命周期深模块（消除 chatgpt / claude 双份重复实现）**
+
+| 组件 | 职责 |
+|---|---|
+| `Bundle` | keys.value_enc 统一明文结构（access/refresh/account/org/plan/email/scope/expires_at/refreshed_at，两家字段超集；存量数据解密兼容） |
+| `Lifecycle` | 刷新主流程骨架：解密读库最新令牌 →（临期 exp / 软过期 7h 判定）→ singleflight 刷新（同密钥并发共享一次网络请求，后台 goroutine 30s 超时跑完落库）→ 失败退避（5xx 1min / 4xx 死令牌 1h）与密钥 `cooldown_until` 联动 → last_error 维护；`EnsureFresh` / `ForceRefresh`（401 自愈，尊重退避）/ `RefreshNow`（控制台手动，无视退避）三个入口 |
+| `Refresher` | 供应商差异回调接口：`RefreshToken(ctx, client, bundle)` 就地刷新（chatgpt 走 form 编码端点 + JWT claims 补齐；claude 走 JSON 端点 + scope/account 补齐） |
+| `SessionStore[T]` | 泛型待完成登录会话存储：TTL 过期清理、单用户/全局上限淘汰（先淘汰再插入，恰压上限）、`Peek`/`Remove`/`MatchUnique`（纯 code 单会话匹配）/`Mutate`/`UpdateIf`（设备码轮询节流原子判定）原语 |
+
+**② Provider 接口与 Registry（消除跨包按 kind 分支泄漏）**
+
+`Provider` 接口覆盖跨包共享的窄能力面：`Kind` / `DisplayName` / `IsBackendURL` /
+`BackendHint` / `ErrNotBackendURL`（防外泄三处把关）/ `SupportsProtocol`（协议
+兼容性声明，替代散落的 `withoutChatGPTKeys` / `withoutClaudeKeys` 硬编码）/
+`ProbeShapes`（探测形态）/ `EnsureFresh` / `ForceRefresh` / `RefreshNowWithClient`
+（返回统一 `Credential{AccessToken, AccountID}`）/ `ApplyHeaders` /
+`PrepareRequest` / `AdjustEndpoint` / `UsageLimitReset` / `InspectMeta`。
+登录流程（授权链接 / 设备码轮询等供应商特异交互）**不在接口内**——api 保留两个
+具体登录流 HTTP 路由入口直接对接各 Manager。
+
+消费方与协议标记：
+
+| 消费方 | 经 Registry 的路径 | 协议标记 |
+|---|---|---|
+| relay | 候选过滤 `filterUnsupportedKeys` / `filterForRelay`（核心管线出站协议 = 入站或 convert 渠道 type）、`sendUpstream` 凭据与鉴权头、401 自愈、429 冷却 `UsageLimitReset`、responses 管线端点与请求体规范化 | `ProtoOpenAIPassthrough` / `ProtoOpenAIResponses` / `openai` / `anthropic` / `gemini` |
+| probe | `hasOAuthKey`（预热/矩阵跳过）、`keyPlainFor` 令牌解析、`ProbeShapes`、出站头与端点拼接 | 同上 |
+| api | `keyDTO` 展示元信息、手动刷新、渠道绑定校验（`IsBackendURL` + 混绑禁止）、导出导入令牌不迁移、改值禁止 | — |
+| cmd/keyway | 启动装配 `oauthkey.NewRegistry(chatgptMgr, claudeMgr)` 注入三处 | — |
+
+新增第三个 OAuth 账号密钥供应商：实现 `Provider`（组合 `Lifecycle` 与
+`SessionStore` 沉淀通用机制）→ 启动处 `Register` 一行 → relay / probe / api 的
+分发逻辑零改动（`store.IsOAuthKey` 仅余数据导入 kind 白名单处使用）。
 
 ## 11. API 设计
 
@@ -1873,7 +1951,7 @@ warnings 清单 + 「刷新页面查看」。
 
 | 层 | 内容 |
 |---|---|
-| 单元 | convert 金样本 round-trip（§7.5）；错误分类器；attempt plan 排序；**熔断器状态机（阈值/指数退避封顶/半开认领单飞/手动恢复/模型维度隔离，注入时钟）**；**streamguard 帧分类/结局判定/首帧窥探（各方言错误帧与终止标记、错误后置仍计失败、窥探不提交/超时/零数据终止）**；AES-GCM/bcrypt |
+| 单元 | convert 金样本 round-trip（§7.5）；错误分类器；attempt plan 排序；**熔断器状态机（阈值/指数退避封顶/半开认领单飞/手动恢复/模型维度隔离，注入时钟）**；**streamguard 帧分类/结局判定/首帧窥探（各方言错误帧与终止标记、错误后置仍计失败、窥探不提交/超时/零数据终止）**；**oauthkey 深模块（singleflight 并发合并、5xx/4xx 退避与软过期保护、401 强制刷新自愈、调用方取消后台落库、SessionStore TTL 清理与上限淘汰、Registry 分发与不支持 kind，v1.6.0）**；AES-GCM/bcrypt |
 | 集成 | httptest 模拟上游矩阵：透传/转换、流式分块边界、失败切换链（网络→换线、429→换 key+冷却、402 计费限额→换 key+长冷却+密钥耗尽切渠道、预算耗尽→换渠道→502 透传）、首字节保护、**流内错误事件 e2e（200+SSE 错误事件→首帧窥探无损切渠道，chat/responses 双管线；内容已透传后的错误事件原样透传但计熔断，连续 3 次开闸）**、**熔断 e2e（跳过期间上游零命中/模型维度隔离/全候选旁路/探测恢复切回/手动恢复与越权 404）**、半开单组合试探与切回/探测恢复切回/手动恢复与越权 404）**、按需线路预热（宽松判定含 4xx 记通、节流与 0=关闭开关）、**链路状态 e2e（用户隔离/管理端全量含所有者/熔断叠加与零尝试补行/渠道删除后不可见）** |
 | 端到端 | 本地起 keyway + mock 上游，真实 Claude Code（ANTHROPIC_BASE_URL 指向）跑工具调用多轮；Cline 会话内切模型；mihomo socks5 做公共代理打通假"墙外"上游 |
 | 探测 | 虚拟延迟注入验证优选排序与退避 |

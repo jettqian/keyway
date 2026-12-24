@@ -19,11 +19,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"keyway/internal/chatgpt"
-	"keyway/internal/claude"
 	"keyway/internal/convert"
 	"keyway/internal/httpx"
 	"keyway/internal/jsonx"
+	"keyway/internal/oauthkey"
 	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/routing"
@@ -73,11 +72,11 @@ func (s *Server) HandleOpenAIPassthrough(path string) gin.HandlerFunc {
 			respondOpenAIError(c, http.StatusInternalServerError, err.Error())
 			return
 		}
-		// chatgpt / claude 后端均无本端点：只用常规 API 密钥；协议不兼容的渠道
-		// 必然不会尝试，先剔除再算熔断视图（否则「唯一可用渠道熔断 + 其余渠道
-		// 不兼容」会被误判为存在可用候选）
+		// OAuth 账号密钥后端均无本端点：按供应商声明剔除（当前全部不支持）；
+		// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图（否则「唯一可用渠道
+		// 熔断 + 其余渠道不兼容」会被误判为存在可用候选）
 		var viable []*routing.ResolvedChannel
-		for _, rc := range withoutOAuthKeys(append(matched, defaults...)) {
+		for _, rc := range s.filterUnsupportedKeys(append(matched, defaults...), oauthkey.ProtoOpenAIPassthrough) {
 			if rc.Channel.ForwardMode == "convert" && rc.Channel.Type != "openai" {
 				continue
 			}
@@ -175,31 +174,32 @@ func (s *Server) HandleOpenAIResponses(c *gin.Context) {
 		return
 	}
 	// 协议不兼容的渠道必然不会尝试，先剔除再算熔断视图（同 completions 管线）：
-	// chatgpt 后端仅支持 /responses；claude 后端仅支持 Anthropic /messages，在此剔除
+	// 仅保留声明支持 /responses 出站的密钥（chatgpt 后端 responses-only），
+	// claude 后端仅支持 Anthropic /messages，在此剔除
 	var viable []*routing.ResolvedChannel
-	for _, rc := range withoutClaudeKeys(append(matched, defaults...)) {
+	for _, rc := range s.filterUnsupportedKeys(append(matched, defaults...), oauthkey.ProtoOpenAIResponses) {
 		if rc.Channel.ForwardMode == "convert" && rc.Channel.Type != "openai" {
 			continue
 		}
 		viable = append(viable, rc)
 	}
 	pipe := &responsesPipe{s: s, c: c, body: body, forward: forward, stream: probe.Stream, privSess: privSess,
-		decoded: map[int64]map[string]any{}, sendBody: map[int64][]byte{}, chatgptBody: map[int64][]byte{}}
+		decoded: map[int64]map[string]any{}, sendBody: map[int64][]byte{}, oauthBody: map[int64][]byte{}}
 	s.runRelay(call, pipe, viable, probe.Model)
 }
 
-// responsesPipe OpenAI Responses 管线 adapter（chatgpt 密钥的出站形态见
+// responsesPipe OpenAI Responses 管线 adapter（OAuth 账号密钥的出站形态见
 // BuildRequest，FR-K11）；失败切换与熔断记账由 runRelay 统一承担
 type responsesPipe struct {
-	s           *Server
-	c           *gin.Context
-	body        []byte
-	forward     *http.Request
-	stream      bool
-	privSess    *privacy.Session
-	decoded     map[int64]map[string]any // 渠道 → 解码后的请求体（含映射后的模型名）
-	sendBody    map[int64][]byte         // 渠道 → 序列化请求体（常规密钥）
-	chatgptBody map[int64][]byte         // 渠道 → chatgpt 规范化请求体（按需生成，同渠道复用）
+	s         *Server
+	c         *gin.Context
+	body      []byte
+	forward   *http.Request
+	stream    bool
+	privSess  *privacy.Session
+	decoded   map[int64]map[string]any // 渠道 → 解码后的请求体（含映射后的模型名）
+	sendBody  map[int64][]byte         // 渠道 → 序列化请求体（常规密钥）
+	oauthBody map[int64][]byte         // 渠道 → OAuth 供应商规范化请求体（按需生成，同渠道复用）
 }
 
 func (p *responsesPipe) Inbound() string                           { return "openai" }
@@ -230,18 +230,19 @@ func (p *responsesPipe) BuildRequest(a *attempt, upstreamModel string) (*upstrea
 		sendBody, _ = json.Marshal(m)
 		p.sendBody[chID] = sendBody
 	}
-	// 按密钥决定出站形态：chatgpt 后端端点无 /v1 段（纯追加拼接 /codex/responses），
-	// 请求体需规范化（store:false、input 数组，FR-K11）；常规密钥维持 /v1 拼接
+	// 按密钥决定出站形态：声明支持 /responses 的 OAuth 账号密钥（chatgpt 后端
+	// 端点无 /v1 段，纯追加拼接）由供应商规范化端点与请求体（FR-K11）；
+	// 常规密钥维持 /v1 拼接
 	endpoint := httpx.UpstreamEndpoint(a.lineURL, "/responses")
-	if a.key.Kind == store.KeyKindChatGPT {
-		endpoint = httpx.UpstreamEndpointBare(a.lineURL, "/responses")
-		if cb, ok := p.chatgptBody[chID]; ok {
+	if prov, ok := p.s.OAuth.Lookup(a.key.Kind); ok && prov.SupportsProtocol(oauthkey.ProtoOpenAIResponses) {
+		endpoint = prov.AdjustEndpoint(a.lineURL, "/responses")
+		if cb, ok := p.oauthBody[chID]; ok {
 			sendBody = cb
 		} else {
 			cm := maps.Clone(m)
-			chatgpt.PrepareRequest(cm)
+			prov.PrepareRequest(cm)
 			sendBody, _ = json.Marshal(cm)
-			p.chatgptBody[chID] = sendBody
+			p.oauthBody[chID] = sendBody
 		}
 	}
 	return &upstreamRequest{url: endpoint, body: sendBody}, nil
@@ -381,8 +382,9 @@ func (s *Server) relay(c *gin.Context, inbound, model string, rawBody []byte, ge
 		respondProtocolError(c, inbound, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// 剔除与当前出站协议不兼容的 OAuth 密钥：chatgpt 仅服务 /responses，claude 仅服务 anthropic 出站
-	matched, defaults = filterForRelay(matched, inbound), filterForRelay(defaults, inbound)
+	// 剔除与当前出站协议不兼容的 OAuth 账号密钥（chatgpt 仅服务 /responses、
+	// claude 仅服务 anthropic 出站，由 Provider.SupportsProtocol 声明）
+	matched, defaults = s.filterForRelay(matched, inbound), s.filterForRelay(defaults, inbound)
 	if inbound == "gemini" {
 		matched, defaults = geminiChannels(matched), geminiChannels(defaults)
 	}
@@ -612,29 +614,26 @@ func ensureIncludeUsage(m map[string]any) {
 	m["stream_options"] = map[string]any{"include_usage": true}
 }
 
-// errKeyUnavailable 密钥凭据当前不可用（chatgpt 令牌刷新失败/退避中、令牌拒绝发往
-// 非 ChatGPT 后端）：属密钥维度问题，调用方换下一组合但不记渠道错误
+// errKeyUnavailable 密钥凭据当前不可用（OAuth 令牌刷新失败/退避中、令牌拒绝发往
+// 非官方后端）：属密钥维度问题，调用方换下一组合但不记渠道错误
 var errKeyUnavailable = errors.New("密钥凭据不可用")
 
 // sendUpstream 发送上游请求（含鉴权头、代理客户端、超时）；
-// kind=chatgpt 密钥：只允许发往 ChatGPT 后端（防令牌外泄到第三方上游），解析
-// 当前有效 access_token（令牌刷新走本组合同一代理路径），附加 chatgpt-account-id
-// 与 Codex 协议头（FR-K11）
+// OAuth 账号密钥统一经供应商注册表分发（v1.6.0）：只允许发往对应官方后端
+// （防令牌外泄到第三方上游），解析当前有效 access_token（令牌刷新走本组合同一
+// 代理路径），鉴权头由供应商注入；常规 API 密钥按出站协议注入
 func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, stream bool) (*http.Response, string, error) {
 	ctx := context.Background()
 	if a.request != nil {
 		ctx = a.request.Context()
 	}
-	var keyPlain, chatgptAccountID string
-	var refreshClient *http.Client // OAuth 密钥的刷新客户端（直连 = 管理器默认）
-	isChatGPTKey := a.key.Kind == store.KeyKindChatGPT
-	isClaudeKey := a.key.Kind == store.KeyKindClaude
-	if isChatGPTKey {
-		if !chatgpt.IsBackendURL(url) {
-			return nil, "", fmt.Errorf("%w：%v（拒绝发往 %s）", errKeyUnavailable, chatgpt.ErrNotBackendURL, shortURL(url))
-		}
-		if s.ChatGPT == nil {
-			return nil, "", fmt.Errorf("%w：令牌管理器未初始化", errKeyUnavailable)
+	var keyPlain string
+	var cred oauthkey.Credential // OAuth 凭据（含账号标识）
+	var prov oauthkey.Provider   // OAuth 供应商（常规 API 密钥为 nil）
+	var refreshClient *http.Client
+	if p, ok := s.OAuth.Lookup(a.key.Kind); ok {
+		if !p.IsBackendURL(url) {
+			return nil, "", fmt.Errorf("%w：%v（拒绝发往 %s）", errKeyUnavailable, p.ErrNotBackendURL(), shortURL(url))
 		}
 		if a.proxyURL != "" {
 			c, err := s.getClient(a.proxyURL)
@@ -643,30 +642,12 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 			}
 			refreshClient = c
 		}
-		token, accountID, ferr := s.ChatGPT.EnsureFresh(ctx, a.key, refreshClient)
+		var ferr error
+		cred, ferr = p.EnsureFresh(ctx, a.key, refreshClient)
 		if ferr != nil {
-			return nil, "", fmt.Errorf("%w：获取 ChatGPT 有效令牌失败: %v", errKeyUnavailable, ferr)
+			return nil, "", fmt.Errorf("%w：获取 %s 有效令牌失败: %v", errKeyUnavailable, p.DisplayName(), ferr)
 		}
-		keyPlain, chatgptAccountID = token, accountID
-	} else if isClaudeKey {
-		if !claude.IsBackendURL(url) {
-			return nil, "", fmt.Errorf("%w：%v（拒绝发往 %s）", errKeyUnavailable, claude.ErrNotBackendURL, shortURL(url))
-		}
-		if s.Claude == nil {
-			return nil, "", fmt.Errorf("%w：Claude 令牌管理器未初始化", errKeyUnavailable)
-		}
-		if a.proxyURL != "" {
-			c, err := s.getClient(a.proxyURL)
-			if err != nil {
-				return nil, "", err
-			}
-			refreshClient = c
-		}
-		token, ferr := s.Claude.EnsureFresh(ctx, a.key, refreshClient)
-		if ferr != nil {
-			return nil, "", fmt.Errorf("%w：获取 Claude 有效令牌失败: %v", errKeyUnavailable, ferr)
-		}
-		keyPlain = token
+		keyPlain, prov = cred.AccessToken, p
 	} else {
 		plain, err := routing.DecodeKeyValue(s.Secret, a.key)
 		if err != nil {
@@ -693,8 +674,8 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Del("Authorization")
 		req.Header.Del("x-api-key")
-		if isClaudeKey {
-			claude.ApplyHeaders(req.Header, token)
+		if prov != nil {
+			prov.ApplyHeaders(req.Header, oauthkey.Credential{AccessToken: token, AccountID: cred.AccountID})
 		} else if protocol == "gemini" {
 			req.Header.Set("x-goog-api-key", token)
 		} else if protocol == "anthropic" {
@@ -709,9 +690,6 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 		}
 		if stream {
 			req.Header.Set("Accept", "text/event-stream")
-		}
-		if chatgptAccountID != "" {
-			chatgpt.ApplyHeaders(req.Header, chatgptAccountID)
 		}
 		return req, nil
 	}
@@ -733,29 +711,14 @@ func (s *Server) sendUpstream(a attempt, method, url string, sendBody []byte, st
 	}
 	// OAuth 密钥 401 自愈：access_token 可能早于软过期被上游提前吊销——就地强刷一次
 	// （遵守退避保护，防失效账号反复打令牌端点）并原样重发；仍 401 则交由管线按密钥级错误换组合
-	if isChatGPTKey && resp.StatusCode == http.StatusUnauthorized && s.ChatGPT != nil {
+	if prov != nil && resp.StatusCode == http.StatusUnauthorized {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
-		token2, _, ferr := s.ChatGPT.ForceRefresh(ctx, a.key, refreshClient)
+		cred2, ferr := prov.ForceRefresh(ctx, a.key, refreshClient)
 		if ferr != nil {
 			return nil, "", fmt.Errorf("%w：401 强制刷新失败: %v", errKeyUnavailable, ferr)
 		}
-		req2, berr := buildReq(token2)
-		if berr != nil {
-			return nil, "", berr
-		}
-		resp, err = client.Do(req2)
-		if err != nil {
-			return nil, "", fmt.Errorf("上游连接失败（%s %s）: %w", a.via, shortURL(a.lineURL), err)
-		}
-	} else if isClaudeKey && resp.StatusCode == http.StatusUnauthorized && s.Claude != nil {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		token2, ferr := s.Claude.ForceRefresh(ctx, a.key, refreshClient)
-		if ferr != nil {
-			return nil, "", fmt.Errorf("%w：401 强制刷新失败: %v", errKeyUnavailable, ferr)
-		}
-		req2, berr := buildReq(token2)
+		req2, berr := buildReq(cred2.AccessToken)
 		if berr != nil {
 			return nil, "", berr
 		}

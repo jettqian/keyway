@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"keyway/internal/oauthkey"
 	"keyway/internal/store"
 )
 
@@ -62,12 +63,12 @@ func TestRefreshReadsLatestStoredBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tok, _, err := m.EnsureFresh(context.Background(), stale, nil)
+	cred, err := m.EnsureFresh(context.Background(), stale, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tok != "new-access" {
-		t.Fatalf("应返回库中最新令牌，实际 %q", tok)
+	if cred.AccessToken != "new-access" {
+		t.Fatalf("应返回库中最新令牌，实际 %q", cred.AccessToken)
 	}
 	if calls != 0 {
 		t.Fatalf("库中令牌已新鲜，不应再请求令牌端点，实际 %d 次", calls)
@@ -93,7 +94,7 @@ func TestRefreshUsesLatestRefreshToken(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m.EnsureFresh(context.Background(), stale, nil); err != nil {
+	if _, err := m.EnsureFresh(context.Background(), stale, nil); err != nil {
 		t.Fatal(err)
 	}
 	if gotRT != "rt-latest" {
@@ -110,8 +111,8 @@ func TestRefreshFailureBackoff(t *testing.T) {
 		backoff  time.Duration
 		wantHint bool // last_error 是否提示重新登录
 	}{
-		{"令牌端点 5xx 短退避", http.StatusBadGateway, refreshRetryBackoff, false},
-		{"invalid_grant 长退避", http.StatusBadRequest, refreshDeadBackoff, true},
+		{"令牌端点 5xx 短退避", http.StatusBadGateway, oauthkey.RetryBackoff, false},
+		{"invalid_grant 长退避", http.StatusBadRequest, oauthkey.DeadBackoff, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -137,7 +138,7 @@ func TestRefreshFailureBackoff(t *testing.T) {
 			})
 
 			for i := 0; i < 3; i++ {
-				if _, _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
+				if _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
 					t.Fatal("刷新失败应报错")
 				}
 			}
@@ -184,7 +185,7 @@ func TestRefreshSuccessKeepsQuotaCooldown(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": access, "refresh_token": "rt2", "expires_in": 3600})
 	})
 	k := seedKey(t, st, secret, Bundle{AccessToken: "a", RefreshToken: "rt", AccountID: "acct", ExpiresAt: 1})
-	if _, _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
+	if _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
 		t.Fatal("刷新失败应报错")
 	}
 	quota := time.Now().Add(5 * time.Hour).Unix()
@@ -214,7 +215,7 @@ func TestRefreshSurvivesCallerCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() {
-		_, _, err := m.EnsureFresh(ctx, k, nil)
+		_, err := m.EnsureFresh(ctx, k, nil)
 		errc <- err
 	}()
 	<-entered
@@ -227,7 +228,7 @@ func TestRefreshSurvivesCallerCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if tok, _, err := m.EnsureFresh(context.Background(), k, nil); err != nil || tok != access {
+		if cred, err := m.EnsureFresh(context.Background(), k, nil); err != nil || cred.AccessToken != access {
 			t.Errorf("加入进行中刷新应拿到新令牌: %v", err)
 		}
 	}()
@@ -248,7 +249,7 @@ func TestRefreshExpiryFromJWT(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": access})
 	})
 	k := seedKey(t, st, secret, Bundle{AccessToken: "a", RefreshToken: "rt", AccountID: "acct", ExpiresAt: 1})
-	if _, _, err := m.EnsureFresh(context.Background(), k, nil); err != nil {
+	if _, err := m.EnsureFresh(context.Background(), k, nil); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := storedBundle(t, st, secret, k.ID)
@@ -264,10 +265,8 @@ func TestRefreshExpiryFromJWT(t *testing.T) {
 }
 
 func pendingState(m *Manager, userID int64) string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for s, p := range m.pending {
-		if p.UserID == userID {
+	for s, e := range m.pending.Snapshot() {
+		if e.UserID == userID {
 			return s
 		}
 	}
@@ -323,11 +322,9 @@ func TestStartLoginCapsPendingPerUser(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	n := map[int64]int{}
-	for _, p := range m.pending {
-		n[p.UserID]++
+	for _, e := range m.pending.Snapshot() {
+		n[e.UserID]++
 	}
 	if n[1] != maxPendingPerUser || n[2] != 1 {
 		t.Fatalf("待完成会话计数异常: %v", n)
@@ -342,9 +339,9 @@ func TestIsBackendURL(t *testing.T) {
 		{"https://chatgpt.com/backend-api/codex", true},
 		{"https://ChatGPT.com/backend-api/codex/", true},
 		{"https://chatgpt.com:443/backend-api/codex", true},
-		{"https://chatgpt.com:8443/backend-api/codex", false},  // 非标准端口拒绝
-		{"https://chatgpt.com/other-path", false},              // 非 codex 路径拒绝
-		{"http://chatgpt.com/backend-api/codex", false},        // 明文 http 不发令牌
+		{"https://chatgpt.com:8443/backend-api/codex", false}, // 非标准端口拒绝
+		{"https://chatgpt.com/other-path", false},             // 非 codex 路径拒绝
+		{"http://chatgpt.com/backend-api/codex", false},       // 明文 http 不发令牌
 		{"https://chatgpt.com.evil.example/backend-api/codex", false},
 		{"https://evil.example/?u=https://chatgpt.com", false},
 		{"https://api.openai.com/v1", false},
@@ -441,18 +438,18 @@ func TestRefreshUpdatesRefreshedAt(t *testing.T) {
 		RefreshedAt: oldRefreshedAt,
 	})
 
-	tok1, _, err := m.EnsureFresh(context.Background(), k, nil)
-	if err != nil || tok1 != access {
-		t.Fatalf("首次软过期刷新失败: tok=%q err=%v", tok1, err)
+	cred1, err := m.EnsureFresh(context.Background(), k, nil)
+	if err != nil || cred1.AccessToken != access {
+		t.Fatalf("首次软过期刷新失败: tok=%q err=%v", cred1.AccessToken, err)
 	}
 	b, freshRow := storedBundle(t, st, secret, k.ID)
 	if b.RefreshedAt <= oldRefreshedAt {
 		t.Fatalf("刷新后必须更新 RefreshedAt: old=%d new=%d", oldRefreshedAt, b.RefreshedAt)
 	}
 	// 用刷新后的行再次调用 EnsureFresh，不应再触发网络刷新
-	tok2, _, err := m.EnsureFresh(context.Background(), &freshRow, nil)
-	if err != nil || tok2 != access {
-		t.Fatalf("刷新后二次获取失败: tok=%q err=%v", tok2, err)
+	cred2, err := m.EnsureFresh(context.Background(), &freshRow, nil)
+	if err != nil || cred2.AccessToken != access {
+		t.Fatalf("刷新后二次获取失败: tok=%q err=%v", cred2.AccessToken, err)
 	}
 	mu.Lock()
 	n := calls
@@ -482,14 +479,14 @@ func TestForceRefreshRespectsDeadBackoff(t *testing.T) {
 		RefreshedAt: time.Now().Unix(),
 	})
 
-	if _, _, err := m.ForceRefresh(context.Background(), k, nil); err == nil {
+	if _, err := m.ForceRefresh(context.Background(), k, nil); err == nil {
 		t.Fatal("第一次 ForceRefresh 应失败")
 	}
 	// 退避期内再次 ForceRefresh / EnsureFresh 均应直接短路，不打令牌端点
-	if _, _, err := m.ForceRefresh(context.Background(), k, nil); err == nil {
+	if _, err := m.ForceRefresh(context.Background(), k, nil); err == nil {
 		t.Fatal("退避期内 ForceRefresh 应返回错误")
 	}
-	if _, _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
+	if _, err := m.EnsureFresh(context.Background(), k, nil); err == nil {
 		t.Fatal("死令牌退避期内 EnsureFresh 应直接短路报错")
 	}
 	mu.Lock()
@@ -596,18 +593,18 @@ func TestDeviceLoginFlow(t *testing.T) {
 	mu.Unlock()
 
 	// 模拟经过轮询间隔：第二次 429 → interval 调大到 10
-	m.mu.Lock()
-	m.devicePending[sess.SessionID].LastPollAt = time.Now().Add(-10 * time.Second)
-	m.mu.Unlock()
+	m.device.Mutate(sess.SessionID, func(p *pendingDeviceAuth) {
+		p.LastPollAt = time.Now().Add(-10 * time.Second)
+	})
 	r2, err := m.PollDeviceLogin(context.Background(), 9, sess.SessionID, "", nil)
 	if err != nil || r2.Status != "pending" || r2.Interval != 10 {
 		t.Fatalf("429 后应调大间隔到 10: %+v %v", r2, err)
 	}
 
 	// 模拟经过间隔：第三次 200 → 自动换取 token 并建密钥
-	m.mu.Lock()
-	m.devicePending[sess.SessionID].LastPollAt = time.Now().Add(-15 * time.Second)
-	m.mu.Unlock()
+	m.device.Mutate(sess.SessionID, func(p *pendingDeviceAuth) {
+		p.LastPollAt = time.Now().Add(-15 * time.Second)
+	})
 	r3, err := m.PollDeviceLogin(context.Background(), 9, sess.SessionID, "my-device-key", nil)
 	if err != nil || r3.Status != "completed" || r3.Key == nil || r3.Key.Name != "my-device-key" {
 		t.Fatalf("设备登录应完成建密钥: %+v %v", r3, err)

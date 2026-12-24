@@ -19,6 +19,7 @@ import (
 	"keyway/internal/claude"
 	"keyway/internal/config"
 	"keyway/internal/fxrate"
+	"keyway/internal/oauthkey"
 	"keyway/internal/pricing"
 	"keyway/internal/privacy"
 	"keyway/internal/probe"
@@ -51,17 +52,20 @@ func buildApp(cfg config.Config) (*app, error) {
 	pm := proxyman.New(st, cfg.Secret)
 	// 渠道×模型熔断器：relay 失败计数/半开试探恢复 + 探测/手动恢复关闭
 	breakerEngine := breaker.New(st.DB(), cfg.BreakerFailThreshold, cfg.BreakerCooldownSec, cfg.BreakerCooldownMaxSec)
-	// ChatGPT / Claude 账号令牌管理（OAuth 登录/刷新，api/relay/probe 共享同一实例）
+	// ChatGPT / Claude 账号令牌管理（OAuth 登录/刷新）；统一注册进 oauthkey.Registry，
+	// relay / probe / api 按 kind 经注册表分发（新增 OAuth 账号密钥供应商只需实现
+	// oauthkey.Provider 并在下面 Register 一行，无需改动 relay/probe/api，v1.6.0）
 	chatgptMgr := chatgpt.NewManager(st, cfg.Secret)
 	claudeMgr := claude.NewManager(st, cfg.Secret)
+	oauthReg := oauthkey.NewRegistry(chatgptMgr, claudeMgr)
 	// 三层隐私保护引擎（L1 头白名单 / L2 元数据与环境清洗 / L3 内容脱敏与流式还原）
 	privacyEngine := privacy.NewEngine(st, cfg.Secret)
 	// 探测器（v1.5.45 起无定时循环）：按需线路预热 + 测试按钮矩阵
-	probeEngine := probe.New(st, cfg.Secret, routingSvc, pm, cfg, breakerEngine, chatgptMgr, claudeMgr)
+	probeEngine := probe.New(st, cfg.Secret, routingSvc, pm, cfg, breakerEngine, oauthReg)
 	// 汇率定时同步（USD→CNY，auto 模式下每 24h 覆盖，manual 保留固定值）
 	fxEngine := fxrate.New(st, cfg.FxSourceURL)
-	apiSvc := api.New(st, cfg.Secret, authSvc, probeEngine, pm, fxEngine, breakerEngine, cfg.BaseURL, chatgptMgr, claudeMgr, privacyEngine)
-	relaySvc := relay.NewServer(st, cfg.Secret, authSvc, routingSvc, logWriter, pm, cfg, breakerEngine, probeEngine, chatgptMgr, claudeMgr, privacyEngine)
+	apiSvc := api.New(st, cfg.Secret, authSvc, probeEngine, pm, fxEngine, breakerEngine, cfg.BaseURL, oauthReg, privacyEngine)
+	relaySvc := relay.NewServer(st, cfg.Secret, authSvc, routingSvc, logWriter, pm, cfg, breakerEngine, probeEngine, oauthReg, privacyEngine)
 
 	stopWriter := make(chan struct{})
 	writerDone := make(chan struct{})

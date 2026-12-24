@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"keyway/internal/breaker"
-	"keyway/internal/chatgpt"
 	"keyway/internal/convert"
 	"keyway/internal/routing"
 	"keyway/internal/store"
@@ -307,7 +306,8 @@ func (s *Server) settleStreamFinal(a *attempt, model string, segTried *bool, fat
 }
 
 // keyErrorCooldownFor 密钥级错误冷却（classifyUpstreamFailure 已消费 body，
-// 这里按已读快照判定；429 优先 Retry-After，chatgpt 订阅限额按重置时间）
+// 这里按已读快照判定；429 优先 Retry-After，OAuth 订阅限额按供应商声明的重置时间，
+// 如 chatgpt 的 usage_limit_reached）
 func (s *Server) keyErrorCooldownFor(status int, retryAfter string, body []byte, k *store.Key) int64 {
 	if status == http.StatusPaymentRequired {
 		return s.quotaCooldown()
@@ -315,12 +315,14 @@ func (s *Server) keyErrorCooldownFor(status int, retryAfter string, body []byte,
 	if status != http.StatusTooManyRequests {
 		return 0
 	}
-	if k != nil && k.Kind == store.KeyKindChatGPT && retryAfter == "" {
-		if sec, ok := chatgpt.UsageLimitReset(body); ok {
-			if sec > 0 {
-				return sec
+	if k != nil && retryAfter == "" {
+		if p, ok := s.OAuth.Lookup(k.Kind); ok {
+			if sec, hit := p.UsageLimitReset(body); hit {
+				if sec > 0 {
+					return sec
+				}
+				return s.quotaCooldown()
 			}
-			return s.quotaCooldown()
 		}
 	}
 	return int64(parseRetryAfter(retryAfter))

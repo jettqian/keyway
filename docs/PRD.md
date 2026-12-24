@@ -1,12 +1,28 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.98
+- 版本：v1.6.0
 - 日期：2026-12-24
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.6.0 **OAuth 账号密钥共享生命周期深模块与统一 Provider 注册表（B11+B12，纯架构重构，
+>   全部既有行为保持）**：chatgpt 与 claude 两包重复维护的 OAuth 生命周期骨架
+>   （加密 Bundle 读写、待完成登录会话表与 TTL/GC、按 keyID singleflight 刷新去重、
+>   刷新退避 / 软过期 / 失败状态持久化、EnsureFresh 与 401 强制刷新自愈、后端 URL
+>   白名单）沉淀为共享深模块 `internal/oauthkey`（Lifecycle + SessionStore + 统一
+>   Bundle），两包瘦身为 oauthkey.Provider 薄适配层（仅保留协议特异部分：ChatGPT
+>   设备码/JWT/`chatgpt-account-id`/`/codex/responses` 端点；Claude 远程授权码/
+>   profile/`anthropic-beta` 头）；relay / probe / api 中按
+>   `key.Kind == chatgpt / claude` 的散落分支统一收进 `oauthkey.Registry` 按
+>   Provider 分发（`SupportsProtocol` 协议兼容性声明替代硬编码过滤、`EnsureFresh`/
+>   `ForceRefresh` 返回统一 `Credential`），relay 与 probe 不再 import chatgpt/claude
+>   包；新增第三个 OAuth 账号密钥供应商只需实现 Provider 并在启动处注册一行，
+>   relay/probe/api 分发逻辑零改动。存量密钥数据与全部 e2e 行为不变；
+>   新增 `internal/oauthkey` 表驱动单测（singleflight 并发合并、退避与软过期
+>   保护、401 自愈、pending 会话过期清理、Registry 分发）。技术细节见
+>   DESIGN §10.6。
 > - v1.5.98 **隐私 Fail-Closed 单点决策与请求头硬红线唯一权威定义（安全收敛，对默认关闭态零影响）**：
 >   ① **Fail-Closed 决策单点化**：L1 `FilterHeaders` 此前在策略加载/编译失败时静默回落默认
 >   策略并放行（安全缺口，v1.5.88 宣称的「引擎异常按 Fail-Closed 返回 503 绝不明文放行」
@@ -1676,6 +1692,7 @@ settings(key, value)        -- 注册策略、保留期、探测频率、飞书 
 | v1.5.27 | 探测端点优先级 responses/messages 优先 + 流式探测（首事件即判通止损）+ 总超时 30s | ✅ 完成 |
 | v1.5.44 | 统计页按令牌筛选（tokenId 查询参数 + 令牌下拉 + logs token_id 索引） | ✅ 完成 |
 | v1.5.50 | 用户配置导出/导入（双模式导出 + 合并导入 + 跨实例令牌保真迁移） | ✅ 完成 |
+| v1.6.0 | OAuth 账号密钥共享生命周期深模块与统一 Provider 注册表（B11+B12 纯重构，行为不变） | ✅ 完成 |
 | v2（视需求） | Gemini 原生、/v1/responses 跨协议转换、通用 OIDC 登录、2FA、MySQL/多实例、Prometheus 指标、协议转换调试抓包（用户显式开启） | 待启动 |
 
 ## 11. 开放问题

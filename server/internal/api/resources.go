@@ -34,23 +34,14 @@ func (s *Server) keyDTO(k *store.Key) gin.H {
 	if k.LastError != nil {
 		dto["lastError"] = *k.LastError
 	}
-	// OAuth 账号密钥解出展示字段（不回显任何令牌明文）
-	if k.Kind == store.KeyKindChatGPT {
-		if b, err := chatgpt.DecryptBundle(s.Secret, k.ValueEnc); err == nil {
-			dto["accountId"] = maskAccountID(b.AccountID)
-			dto["plan"] = b.Plan
-			dto["expiresAt"] = b.ExpiresAt
-			if b.Email != "" {
-				dto["email"] = b.Email
-			}
-		}
-	} else if k.Kind == store.KeyKindClaude {
-		if b, err := claude.DecryptBundle(s.Secret, k.ValueEnc); err == nil {
-			dto["accountId"] = maskAccountID(b.AccountID)
-			dto["plan"] = b.Plan
-			dto["expiresAt"] = b.ExpiresAt
-			if b.Email != "" {
-				dto["email"] = b.Email
+	// OAuth 账号密钥解出展示字段（不回显任何令牌明文）；供应商经注册表分发
+	if p, ok := s.OAuth.Lookup(k.Kind); ok {
+		if meta := p.InspectMeta(s.Secret, k.ValueEnc); meta != nil {
+			dto["accountId"] = maskAccountID(meta.AccountID)
+			dto["plan"] = meta.Plan
+			dto["expiresAt"] = meta.ExpiresAt
+			if meta.Email != "" {
+				dto["email"] = meta.Email
 			}
 		}
 	}
@@ -162,7 +153,7 @@ func (s *Server) handleUpdateKeyStatus(c *gin.Context) {
 	s.ok(c, gin.H{})
 }
 
-// handleUpdateKeyEditGuard 提取本人密钥；chatgpt 密钥禁止改值（令牌由 OAuth 流程管理）
+// handleUpdateKeyEditGuard 提取本人密钥；OAuth 账号密钥禁止改值（令牌由 OAuth 流程管理）
 func (s *Server) handleUpdateKeyEditGuard(c *gin.Context, hasValue bool) (*store.Key, bool) {
 	id, _ := strconv.ParseInt(c.Param("id"), 10, 64)
 	var k store.Key
@@ -170,7 +161,7 @@ func (s *Server) handleUpdateKeyEditGuard(c *gin.Context, hasValue bool) (*store
 		s.fail(c, http.StatusNotFound, "密钥不存在")
 		return nil, false
 	}
-	if hasValue && store.IsOAuthKey(k.Kind) {
+	if hasValue && s.OAuth.IsOAuthKind(k.Kind) {
 		s.fail(c, http.StatusBadRequest, "账号登录型密钥不支持直接改值，请删除后重新登录或使用刷新")
 		return nil, false
 	}
@@ -245,14 +236,15 @@ func (s *Server) inferKeyProxyURL(userID, keyID int64) string {
 	return ""
 }
 
-// handleRefreshKey 手动刷新 OAuth 账号密钥令牌（支持 chatgpt 与 claude；可选代理参数）
+// handleRefreshKey 手动刷新 OAuth 账号密钥令牌（可选代理参数）；供应商经注册表分发
 func (s *Server) handleRefreshKey(c *gin.Context) {
 	k, ok := s.loadOwnKey(c)
 	if !ok {
 		return
 	}
-	if !store.IsOAuthKey(k.Kind) {
-		s.fail(c, http.StatusBadRequest, "仅账号登录型密钥（ChatGPT / Claude）支持刷新")
+	p, isOAuth := s.OAuth.Lookup(k.Kind)
+	if !isOAuth {
+		s.fail(c, http.StatusBadRequest, fmt.Sprintf("仅账号登录型密钥（%s）支持刷新", strings.Join(s.OAuth.DisplayNames(), " / ")))
 		return
 	}
 	var req struct {
@@ -270,22 +262,7 @@ func (s *Server) handleRefreshKey(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	var err error
-	switch k.Kind {
-	case store.KeyKindChatGPT:
-		if s.ChatGPT == nil {
-			s.fail(c, http.StatusInternalServerError, "ChatGPT 令牌管理器未初始化")
-			return
-		}
-		err = s.ChatGPT.RefreshNowWithClient(c.Request.Context(), k, cl)
-	case store.KeyKindClaude:
-		if s.Claude == nil {
-			s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
-			return
-		}
-		err = s.Claude.RefreshNowWithClient(c.Request.Context(), k, cl)
-	}
-	if err != nil {
+	if err := p.RefreshNowWithClient(c.Request.Context(), k, cl); err != nil {
 		s.fail(c, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -306,7 +283,11 @@ func (s *Server) loadOwnKey(c *gin.Context) (*store.Key, bool) {
 
 // handleChatGPTLoginStart 发起 ChatGPT 账号登录（PKCE 回调模式，备用）
 func (s *Server) handleChatGPTLoginStart(c *gin.Context) {
-	authURL, err := s.ChatGPT.StartLogin(currentUser(c).ID)
+	m, ok := s.requireChatGPT(c)
+	if !ok {
+		return
+	}
+	authURL, err := m.StartLogin(currentUser(c).ID)
 	if err != nil {
 		s.fail(c, http.StatusInternalServerError, err.Error())
 		return
@@ -314,8 +295,21 @@ func (s *Server) handleChatGPTLoginStart(c *gin.Context) {
 	s.ok(c, gin.H{"authUrl": authURL})
 }
 
+// requireChatGPT 从注册表解析 ChatGPT 登录流管理器（未注册返回错误响应）
+func (s *Server) requireChatGPT(c *gin.Context) (*chatgpt.Manager, bool) {
+	if s.chatgpt == nil {
+		s.fail(c, http.StatusInternalServerError, "ChatGPT 令牌管理器未初始化")
+		return nil, false
+	}
+	return s.chatgpt, true
+}
+
 // handleChatGPTLoginComplete 粘贴回调地址完成登录并创建 kind=chatgpt 密钥
 func (s *Server) handleChatGPTLoginComplete(c *gin.Context) {
+	m, mok := s.requireChatGPT(c)
+	if !mok {
+		return
+	}
 	var req struct {
 		CallbackURL string `json:"callbackUrl"`
 		Name        string `json:"name"`
@@ -331,7 +325,7 @@ func (s *Server) handleChatGPTLoginComplete(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	k, info, err := s.ChatGPT.CompleteLoginWithClient(c.Request.Context(), currentUser(c).ID, req.CallbackURL, trimOrEmpty(req.Name), cl)
+	k, info, err := m.CompleteLoginWithClient(c.Request.Context(), currentUser(c).ID, req.CallbackURL, trimOrEmpty(req.Name), cl)
 	if err != nil {
 		s.fail(c, http.StatusBadRequest, err.Error())
 		return
@@ -341,6 +335,10 @@ func (s *Server) handleChatGPTLoginComplete(c *gin.Context) {
 
 // handleChatGPTDeviceStart 发起 ChatGPT 设备码登录（推荐模式，无需 localhost 回调端口）
 func (s *Server) handleChatGPTDeviceStart(c *gin.Context) {
+	m, mok := s.requireChatGPT(c)
+	if !mok {
+		return
+	}
 	var req struct {
 		ProxyID  int64  `json:"proxyId"`
 		ProxyURL string `json:"proxyUrl"`
@@ -353,7 +351,7 @@ func (s *Server) handleChatGPTDeviceStart(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	sess, err := s.ChatGPT.StartDeviceLogin(c.Request.Context(), currentUser(c).ID, cl)
+	sess, err := m.StartDeviceLogin(c.Request.Context(), currentUser(c).ID, cl)
 	if err != nil {
 		s.fail(c, http.StatusBadGateway, err.Error())
 		return
@@ -363,6 +361,10 @@ func (s *Server) handleChatGPTDeviceStart(c *gin.Context) {
 
 // handleChatGPTDevicePoll 轮询 ChatGPT 设备码授权状态；确认后自动落库 kind=chatgpt 密钥
 func (s *Server) handleChatGPTDevicePoll(c *gin.Context) {
+	m, mok := s.requireChatGPT(c)
+	if !mok {
+		return
+	}
 	var req struct {
 		SessionID string `json:"sessionId"`
 		Name      string `json:"name"`
@@ -378,7 +380,7 @@ func (s *Server) handleChatGPTDevicePoll(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	res, err := s.ChatGPT.PollDeviceLogin(c.Request.Context(), currentUser(c).ID, trimOrEmpty(req.SessionID), trimOrEmpty(req.Name), cl)
+	res, err := m.PollDeviceLogin(c.Request.Context(), currentUser(c).ID, trimOrEmpty(req.SessionID), trimOrEmpty(req.Name), cl)
 	if err != nil {
 		s.fail(c, http.StatusBadRequest, err.Error())
 		return
@@ -398,11 +400,11 @@ func (s *Server) handleChatGPTDevicePoll(c *gin.Context) {
 
 // handleClaudeLoginStart 发起 Claude 账号远程授权码登录（PKCE + 官方回调展示页）
 func (s *Server) handleClaudeLoginStart(c *gin.Context) {
-	if s.Claude == nil {
-		s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
+	m, ok := s.requireClaude(c)
+	if !ok {
 		return
 	}
-	authURL, err := s.Claude.StartLogin(currentUser(c).ID)
+	authURL, err := m.StartLogin(currentUser(c).ID)
 	if err != nil {
 		s.fail(c, http.StatusInternalServerError, err.Error())
 		return
@@ -412,8 +414,8 @@ func (s *Server) handleClaudeLoginStart(c *gin.Context) {
 
 // handleClaudeLoginComplete 用 Anthropic 回调页展示的授权码完成登录并创建 kind=claude 密钥
 func (s *Server) handleClaudeLoginComplete(c *gin.Context) {
-	if s.Claude == nil {
-		s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
+	m, ok := s.requireClaude(c)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -431,7 +433,7 @@ func (s *Server) handleClaudeLoginComplete(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, cerr.Error())
 		return
 	}
-	k, info, err := s.Claude.CompleteLoginWithClient(c.Request.Context(), currentUser(c).ID, req.AuthCode, trimOrEmpty(req.Name), cl)
+	k, info, err := m.CompleteLoginWithClient(c.Request.Context(), currentUser(c).ID, req.AuthCode, trimOrEmpty(req.Name), cl)
 	if err != nil {
 		s.fail(c, http.StatusBadRequest, err.Error())
 		return
@@ -589,7 +591,7 @@ func (s *Server) handleCreateChannel(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "包含不属于你的密钥")
 		return
 	}
-	if msg := validateKeyBinding(s.keyKinds(in.KeyIDs), nonEmpty(in.BaseURLs)); msg != "" {
+	if msg := s.validateKeyBinding(s.keyKinds(in.KeyIDs), nonEmpty(in.BaseURLs)); msg != "" {
 		s.fail(c, http.StatusBadRequest, msg)
 		return
 	}
@@ -649,7 +651,7 @@ func (s *Server) handleUpdateChannel(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "包含不属于你的密钥")
 		return
 	}
-	if msg := validateKeyBinding(s.keyKinds(in.KeyIDs), nonEmpty(in.BaseURLs)); msg != "" {
+	if msg := s.validateKeyBinding(s.keyKinds(in.KeyIDs), nonEmpty(in.BaseURLs)); msg != "" {
 		s.fail(c, http.StatusBadRequest, msg)
 		return
 	}
@@ -1032,36 +1034,25 @@ func (s *Server) keyKinds(keyIDs []int64) map[int64]string {
 	return kinds
 }
 
-// validateKeyBinding 渠道密钥绑定校验：OAuth 账号令牌（chatgpt / claude）可操作整个账号，
-// 绑到第三方上游即外泄——含 OAuth 密钥的渠道全部线路必须指向对应官方后端；且不得与常规 API 密钥
-// 或其他类型 OAuth 密钥混绑（端点与鉴权头互不兼容）
-func validateKeyBinding(kinds map[int64]string, baseURLs []string) string {
-	chatgptN, claudeN := 0, 0
+// validateKeyBinding 渠道密钥绑定校验：OAuth 账号令牌（注册表内的账号登录型
+// 密钥）可操作整个账号，绑到第三方上游即外泄——含 OAuth 密钥的渠道全部线路
+// 必须指向对应官方后端；且不得与常规 API 密钥或其他类型 OAuth 密钥混绑
+// （端点与鉴权头互不兼容）。新增供应商零改动：校验按注册表分发
+func (s *Server) validateKeyBinding(kinds map[int64]string, baseURLs []string) string {
+	oauthCounts := map[string]int{}
 	for _, kind := range kinds {
-		switch kind {
-		case store.KeyKindChatGPT:
-			chatgptN++
-		case store.KeyKindClaude:
-			claudeN++
+		if s.OAuth.IsOAuthKind(kind) {
+			oauthCounts[kind]++
 		}
 	}
-	if chatgptN > 0 {
-		if chatgptN != len(kinds) {
-			return "ChatGPT 账号密钥不能与常规 API 密钥绑定在同一渠道（亦不可与其他类型密钥混绑）"
+	for kind, n := range oauthCounts {
+		p, _ := s.OAuth.Lookup(kind)
+		if n != len(kinds) {
+			return p.DisplayName() + " 账号密钥不能与常规 API 密钥绑定在同一渠道（亦不可与其他类型密钥混绑）"
 		}
 		for _, u := range baseURLs {
-			if !chatgpt.IsBackendURL(u) {
-				return "绑定 ChatGPT 账号密钥的渠道，线路只能是 ChatGPT 后端（https://chatgpt.com/backend-api/codex），当前含：" + u
-			}
-		}
-	}
-	if claudeN > 0 {
-		if claudeN != len(kinds) {
-			return "Claude 账号密钥不能与常规 API 密钥绑定在同一渠道（亦不可与其他类型密钥混绑）"
-		}
-		for _, u := range baseURLs {
-			if !claude.IsBackendURL(u) {
-				return "绑定 Claude 账号密钥的渠道，线路只能是 Anthropic 官方后端（https://api.anthropic.com），当前含：" + u
+			if !p.IsBackendURL(u) {
+				return "绑定 " + p.DisplayName() + " 账号密钥的渠道，线路只能是 " + p.BackendHint() + "，当前含：" + u
 			}
 		}
 	}
@@ -1170,4 +1161,13 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// requireClaude 从注册表解析 Claude 登录流管理器（未注册返回错误响应）
+func (s *Server) requireClaude(c *gin.Context) (*claude.Manager, bool) {
+	if s.claude == nil {
+		s.fail(c, http.StatusInternalServerError, "Claude 令牌管理器未初始化")
+		return nil, false
+	}
+	return s.claude, true
 }

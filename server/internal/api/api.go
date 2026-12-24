@@ -13,6 +13,7 @@ import (
 	"keyway/internal/chatgpt"
 	"keyway/internal/claude"
 	"keyway/internal/fxrate"
+	"keyway/internal/oauthkey"
 	"keyway/internal/privacy"
 	"keyway/internal/probe"
 	"keyway/internal/proxyman"
@@ -29,13 +30,28 @@ type Server struct {
 	Fx      *fxrate.Engine
 	Breaker *breaker.Engine
 	BaseURL string
-	ChatGPT *chatgpt.Manager // ChatGPT 账号登录与令牌刷新（v1.5.81）
-	Claude  *claude.Manager  // Claude 账号登录与令牌刷新
-	Privacy *privacy.Engine  // 三层隐私保护引擎
+	// OAuth OAuth 账号密钥供应商注册表：密钥列表展示 / 手动刷新 / 渠道绑定校验
+	// 等按 kind 分发的逻辑统一走注册表（v1.6.0）
+	OAuth *oauthkey.Registry
+	// chatgpt / claude 两个具体登录流（授权链接 / 设备码轮询）的供应商特异
+	// 交互端点使用，由注册表解析缓存；登录流 HTTP 路由保留具体入口
+	chatgpt *chatgpt.Manager
+	claude  *claude.Manager
+	Privacy *privacy.Engine // 三层隐私保护引擎
 }
 
-func New(st *store.Store, secret string, a *auth.Service, p *probe.Engine, pm *proxyman.Manager, fx *fxrate.Engine, bk *breaker.Engine, baseURL string, cg *chatgpt.Manager, cl *claude.Manager, pv *privacy.Engine) *Server {
-	return &Server{Store: st, Secret: secret, Auth: a, Probe: p, PM: pm, Fx: fx, Breaker: bk, BaseURL: baseURL, ChatGPT: cg, Claude: cl, Privacy: pv}
+func New(st *store.Store, secret string, a *auth.Service, p *probe.Engine, pm *proxyman.Manager, fx *fxrate.Engine, bk *breaker.Engine, baseURL string, oauth *oauthkey.Registry, pv *privacy.Engine) *Server {
+	if oauth == nil {
+		oauth = oauthkey.NewRegistry()
+	}
+	s := &Server{Store: st, Secret: secret, Auth: a, Probe: p, PM: pm, Fx: fx, Breaker: bk, BaseURL: baseURL, OAuth: oauth, Privacy: pv}
+	if p, ok := oauth.Lookup(store.KeyKindChatGPT); ok {
+		s.chatgpt, _ = p.(*chatgpt.Manager)
+	}
+	if p, ok := oauth.Lookup(store.KeyKindClaude); ok {
+		s.claude, _ = p.(*claude.Manager)
+	}
+	return s
 }
 
 const sessionCookie = "keyway_session"

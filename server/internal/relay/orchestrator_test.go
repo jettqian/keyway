@@ -44,7 +44,7 @@ func orchSetup(t *testing.T, failThreshold int) *orchEnv {
 	logs := usage.NewWriter(st.DB())
 	srv := NewServer(st, secret, nil, routing.New(st, secret),
 		logs, proxyman.New(st, secret), cfg,
-		breaker.New(st.DB(), failThreshold, 600, 3600), nil, nil, nil, nil)
+		breaker.New(st.DB(), failThreshold, 600, 3600), nil, nil, nil)
 	return &orchEnv{srv: srv, st: st, secret: secret, logs: logs,
 		call: &relayCall{token: &store.Token{ID: 7}, user: &store.User{ID: 1}}}
 }
