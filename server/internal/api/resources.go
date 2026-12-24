@@ -467,97 +467,6 @@ type channelInput struct {
 	FromTemplateID *int64 `json:"fromTemplateId"`
 }
 
-func (s *Server) validateChannel(in *channelInput) string {
-	if trimOrEmpty(in.Name) == "" {
-		return "名称不能为空"
-	}
-	if in.ForwardMode == "" {
-		in.ForwardMode = "passthrough"
-	}
-	if in.ForwardMode != "passthrough" && in.ForwardMode != "convert" {
-		return "转发模式必须为 passthrough 或 convert"
-	}
-	// 协议类型只在跨协议转换时才需要；透明转发沿用入站协议，无需选择
-	if in.ForwardMode == "convert" && in.Type != "openai" && in.Type != "anthropic" {
-		return "跨协议转换模式必须指定目标协议（openai 或 anthropic）"
-	}
-	if n := len(nonEmpty(in.BaseURLs)); n < 1 || n > 5 {
-		return "线路数量须为 1~5"
-	}
-	// 启用中的渠道必须绑定密钥；草稿（停用）允许 0 把，便于先建后绑
-	if in.Enabled {
-		if len(in.KeyIDs) < 1 || len(in.KeyIDs) > 5 {
-			return "启用中的渠道须绑定 1~5 把密钥（停用状态可作为草稿保存）"
-		}
-	} else if len(in.KeyIDs) > 5 {
-		return "绑定密钥数量须为 0~5"
-	}
-	if in.KeyStrategy == "" {
-		in.KeyStrategy = "ordered"
-	}
-	if in.LineStrategy == "" {
-		in.LineStrategy = "auto"
-	}
-	in.ProxyPolicy = proxyman.NormalizeProxyPolicy(in.ProxyPolicy)
-	if in.PricingMode == "" {
-		in.PricingMode = "usd"
-	}
-	if in.PricingMode != "usd" && in.PricingMode != "cny_ratio" {
-		return "计价模式须为 usd 或 cny_ratio"
-	}
-	if in.PriceMultiplier < 0 {
-		return "价格倍率不能为负"
-	}
-	if in.PricingMode == "cny_ratio" && in.CNYRatio <= 0 {
-		return "人民币渠道须填写换算比（$1 官方用量实收人民币金额）"
-	}
-	return ""
-}
-
-func (s *Server) applyChannelInput(ch *store.Channel, in *channelInput, copyFrom *int64) error {
-	ch.Name = trimOrEmpty(in.Name)
-	ch.Type = in.Type
-	urls := nonEmpty(in.BaseURLs)
-	ch.BaseURLsJSON = string(mustJSONStr(urls))
-	if in.KeyIDs == nil {
-		in.KeyIDs = []int64{}
-	}
-	ch.KeyIDsJSON = string(mustJSONStr(in.KeyIDs))
-	ch.KeyStrategy = in.KeyStrategy
-	ch.LineStrategy = in.LineStrategy
-	ch.AllowPublicProxy = boolToInt(in.AllowPublicProxy)
-	ch.ProxyPolicy = proxyman.NormalizeProxyPolicy(in.ProxyPolicy)
-	ch.ModelsJSON = string(mustJSONStr(nonEmpty(in.Models)))
-	ch.ModelMappingJSON = string(mustJSONStr(in.ModelMapping))
-	ch.ForwardMode = in.ForwardMode
-	ch.Priority = in.Priority
-	if in.PriceMultiplier > 0 {
-		ch.PriceMultiplier = in.PriceMultiplier
-	} else {
-		ch.PriceMultiplier = 1
-	}
-	if in.PricingMode == "cny_ratio" {
-		ch.PricingMode = "cny_ratio"
-		ch.CNYRatio = in.CNYRatio
-	} else {
-		ch.PricingMode = "usd"
-		ch.CNYRatio = 0
-	}
-	ch.IsDefault = boolToInt(in.IsDefault)
-	ch.Enabled = boolToInt(in.Enabled)
-	if copyFrom != nil {
-		ch.CopiedFromTemplateID = copyFrom
-	}
-	if trimOrEmpty(in.ProxyURL) != "" {
-		enc, err := crypto.Encrypt(s.Secret, "proxy", []byte(in.ProxyURL))
-		if err != nil {
-			return err
-		}
-		ch.ProxyURLEnc = enc
-	}
-	return nil
-}
-
 func (s *Server) handleListChannels(c *gin.Context) {
 	var chans []store.Channel
 	s.Store.DB().Where("user_id = ? ORDER BY priority DESC, id", currentUser(c).ID).Find(&chans)
@@ -574,25 +483,16 @@ func (s *Server) handleCreateChannel(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "非法请求体")
 		return
 	}
-	if msg := s.validateChannel(&in); msg != "" {
+	ch := store.Channel{UserID: currentUser(c).ID, CreatedAt: time.Now().Unix()}
+	msg, err := s.validateAndApplyChannelWrite(&ch, &in, channelWriteOptions{
+		mode: channelWriteCreate, copyFrom: in.FromTemplateID,
+	})
+	if msg != "" {
 		s.fail(c, http.StatusBadRequest, msg)
 		return
 	}
-	if msg := validatePersonalProxy(in.ProxyURL); msg != "" {
-		s.fail(c, http.StatusBadRequest, msg)
-		return
-	}
-	if msg := validateProxyOnly(in.ProxyPolicy, trimOrEmpty(in.ProxyURL) != "", in.AllowPublicProxy); msg != "" {
-		s.fail(c, http.StatusBadRequest, msg)
-		return
-	}
-	// 校验密钥归属
-	if len(in.KeyIDs) > 0 && !s.ownsKeys(currentUser(c).ID, in.KeyIDs) {
-		s.fail(c, http.StatusBadRequest, "包含不属于你的密钥")
-		return
-	}
-	if msg := s.validateKeyBinding(s.keyKinds(in.KeyIDs), nonEmpty(in.BaseURLs)); msg != "" {
-		s.fail(c, http.StatusBadRequest, msg)
+	if err != nil {
+		s.fail(c, http.StatusInternalServerError, "保存失败")
 		return
 	}
 	// 从模板开始：仅校验模板有效并记录来源，字段值以用户提交为准（前端预填模板配置）
@@ -604,11 +504,6 @@ func (s *Server) handleCreateChannel(c *gin.Context) {
 			return
 		}
 		tpl = &t
-	}
-	ch := store.Channel{UserID: currentUser(c).ID, CreatedAt: time.Now().Unix()}
-	if err := s.applyChannelInput(&ch, &in, in.FromTemplateID); err != nil {
-		s.fail(c, http.StatusInternalServerError, "保存失败")
-		return
 	}
 	if err := s.Store.DB().Create(&ch).Error; err != nil {
 		s.fail(c, http.StatusInternalServerError, "创建失败")
@@ -635,27 +530,12 @@ func (s *Server) handleUpdateChannel(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "非法请求体")
 		return
 	}
-	if msg := s.validateChannel(&in); msg != "" {
+	msg, err := s.validateAndApplyChannelWrite(&ch, &in, channelWriteOptions{mode: channelWriteUpdate})
+	if msg != "" {
 		s.fail(c, http.StatusBadRequest, msg)
 		return
 	}
-	if msg := validatePersonalProxy(in.ProxyURL); msg != "" {
-		s.fail(c, http.StatusBadRequest, msg)
-		return
-	}
-	if msg := validateProxyOnly(in.ProxyPolicy, trimOrEmpty(in.ProxyURL) != "" || ch.ProxyURLEnc != nil, in.AllowPublicProxy); msg != "" {
-		s.fail(c, http.StatusBadRequest, msg)
-		return
-	}
-	if len(in.KeyIDs) > 0 && !s.ownsKeys(currentUser(c).ID, in.KeyIDs) {
-		s.fail(c, http.StatusBadRequest, "包含不属于你的密钥")
-		return
-	}
-	if msg := s.validateKeyBinding(s.keyKinds(in.KeyIDs), nonEmpty(in.BaseURLs)); msg != "" {
-		s.fail(c, http.StatusBadRequest, msg)
-		return
-	}
-	if err := s.applyChannelInput(&ch, &in, nil); err != nil {
+	if err != nil {
 		s.fail(c, http.StatusInternalServerError, "保存失败")
 		return
 	}
@@ -1066,29 +946,6 @@ func (s *Server) ownsKeys(userID int64, keyIDs []int64) bool {
 	var count int64
 	s.Store.DB().Model(&store.Key{}).Where("user_id = ? AND id IN ?", userID, keyIDs).Count(&count)
 	return count == int64(len(keyIDs))
-}
-
-// validateProxyOnly 仅代理策略要求渠道至少有一条代理路径（个人代理或公共代理），
-// 否则 proxyman.Paths 返回空集合、渠道零可用路径
-func validateProxyOnly(policy string, hasPersonalProxy, allowPublic bool) string {
-	if proxyman.NormalizeProxyPolicy(policy) != proxyman.ProxyPolicyProxyOnly {
-		return ""
-	}
-	if !hasPersonalProxy && !allowPublic {
-		return "仅代理策略要求先配置个人代理或开启公共代理"
-	}
-	return ""
-}
-
-func validatePersonalProxy(raw string) string {
-	raw = trimOrEmpty(raw)
-	if raw == "" {
-		return ""
-	}
-	if _, err := httpx.ParseProxyURL(raw); err != nil {
-		return "个人代理地址无效: " + err.Error()
-	}
-	return ""
 }
 
 func (s *Server) clearOtherDefaults(userID, keepID int64) {

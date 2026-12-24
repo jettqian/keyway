@@ -404,32 +404,21 @@ func (s *Server) importUserConfig(tx *gorm.DB, userID int64, in *configExportFil
 			ci.Enabled = false
 			drafted = true
 		}
-		if msg := s.validateChannel(&ci); msg != "" {
-			res.ChannelsSkipped++
-			res.warn("渠道「%s」校验失败已跳过：%s", name, msg)
-			continue
-		}
-		if msg := validatePersonalProxy(ci.ProxyURL); msg != "" {
-			res.ChannelsSkipped++
-			res.warn("渠道「%s」校验失败已跳过：%s", name, msg)
-			continue
-		}
-		if msg := validateProxyOnly(ci.ProxyPolicy, trimOrEmpty(ci.ProxyURL) != "", ci.AllowPublicProxy); msg != "" {
-			res.ChannelsSkipped++
-			res.warn("渠道「%s」校验失败已跳过：%s", name, msg)
-			continue
-		}
+		// 事务内密钥类型映射（导入新建的密钥未提交，不能按库查类型）
 		kinds := make(map[int64]string, len(keyIDs))
 		for _, id := range keyIDs {
 			kinds[id] = keyKindByID[id]
 		}
-		if msg := s.validateKeyBinding(kinds, nonEmpty(ci.BaseURLs)); msg != "" {
+		ch := store.Channel{UserID: userID, CreatedAt: now}
+		// 写校验与字段应用统一走深模块（与创建/编辑同序列；密钥按名称重映射
+		// 自本人集合，归属天然成立）
+		if msg, err := s.validateAndApplyChannelWrite(&ch, &ci, channelWriteOptions{
+			mode: channelWriteImport, keyKinds: kinds,
+		}); msg != "" {
 			res.ChannelsSkipped++
 			res.warn("渠道「%s」校验失败已跳过：%s", name, msg)
 			continue
-		}
-		ch := store.Channel{UserID: userID, CreatedAt: now}
-		if err := s.applyChannelInput(&ch, &ci, nil); err != nil {
+		} else if err != nil {
 			return fmt.Errorf("处理渠道「%s」失败: %w", name, err)
 		}
 		if err := tx.Create(&ch).Error; err != nil {

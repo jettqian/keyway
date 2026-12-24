@@ -1,12 +1,18 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.6.1
+- 版本：v1.6.2
 - 日期：2026-12-24
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.6.2 **渠道写校验/应用序列单点化（C3，纯重构）**：渠道创建/编辑/配置导入
+>   三个写入口各自拼装的校验与字段应用序列收敛为统一深模块
+>   `api/channel_write.go`（`validateAndApplyChannelWrite`），三入口走完全相同的
+>   6 步序列；`hasPersonalProxy` 等入口差异分叉在模块内按 `channelWriteMode`
+>   单点判定，创建/编辑/导入对外语义零变化；新增表驱动单测覆盖三模式校验序列、
+>   仅代理策略边界、密钥归属与绑定校验、字段应用。详见 DESIGN §11.1/§11.3。
 > - v1.6.1 **模型价目 lookup 链单点化（C8，纯重构）**：计费、公开模型汇总、模型目录
 >   展示三处各自手写的「模型名 → 价目」查找代码收敛为唯一深接口
 >   `usage.PriceCatalog`（`BuildPriceCatalog` + `Lookup`，`PriceCatalogOptions`

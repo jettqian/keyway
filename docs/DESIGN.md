@@ -1,6 +1,23 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.95。**模型价目 lookup 链单点化（C8，纯重构）**：计费（`usage.ComputeCost`）、
+- 版本：v1.96。**渠道写校验/应用序列单点化（C3，纯重构）**：渠道创建
+  （`handleCreateChannel`）、编辑（`handleUpdateChannel`）与配置导入
+  （`importUserConfig` 渠道段）三个写入口各自拼装的校验与字段应用序列
+  （基础字段校验 → 个人代理校验 → 仅代理策略校验 → 密钥归属 → 密钥绑定 →
+  字段规范化与加密应用）收敛为统一深模块 `api/channel_write.go`
+  （`validateAndApplyChannelWrite` + `channelWriteMode`/`channelWriteOptions`），
+  三入口走完全相同的 6 步序列。修复既有分叉：`hasPersonalProxy` 参数由调用方
+  手拼（创建/导入看新地址、编辑另计已有代理）改为模块内按模式单点判定
+  （编辑留空地址 = 不变更，沿用现有个人代理）；导入入口密钥归属按名称重映射
+  天然成立（跳过查库）、类型注入事务内映射（新建密钥未提交不可查库）的差异
+  在 `channelWriteMode` 集中声明。创建/编辑/导入三处 handler/import 退化为
+  精简调用（仅保留 HTTP 语义：模板 404、持久化与熔断清理、导入幂等复用）；
+  `validateChannel`/`applyChannelInput`/`validatePersonalProxy`/`validateProxyOnly`
+  随序列迁入 `channel_write.go` 内聚。既有三入口对外语义零变化（校验错误文案、
+  顺序与落库行为不变）；新增 `api/channel_write_test.go` 表驱动单测直接覆盖
+  三模式校验序列、仅代理策略边界、个人代理地址、密钥归属与 OAuth/API 密钥
+  绑定校验、以及字段规范化与加密应用。
+  前版 v1.95。**模型价目 lookup 链单点化（C8，纯重构）**：计费（`usage.ComputeCost`）、
   公开汇总（`summary.readPrices`）与目录展示（`api/model_catalog`）三处各自手写的
   「模型名 → 价目」查找代码（计费 `priceSnapshot.lookup`/`lookupPricing`、汇总
   exact/bare/suffix 三级索引 + 目录关联价两候选循环、目录展示 `pricingMap` +
@@ -1831,7 +1848,7 @@ POST /api/keys/chatgpt/login/complete {callbackUrl, name?}
 | GET/PUT /api/privacy/policy | 读取/保存当前用户的三层隐私保护策略（L1 基础 / L2 增强 / L3 内容，v1.5.88） |
 | POST /api/privacy/test | 「试一试」实时脱敏与还原预览（不写内存 Vault、不记观测日志，v1.5.88） |
 | GET/DELETE /api/privacy/events；POST /api/privacy/vault/clear | 查询/清空隐私保护观测摘要（不含原值明文）；清空用户内存映射表（v1.5.88） |
-| GET/POST/PUT/DELETE /api/channels[/:id] | 渠道 CRUD（POST 支持可选 from_template_id：校验模板并计数，见 §9） |
+| GET/POST/PUT/DELETE /api/channels[/:id] | 渠道 CRUD（POST 支持可选 from_template_id：校验模板并计数，见 §9）。创建/编辑/导入三入口的写校验与字段应用统一走 `channel_write.go` 深模块（v1.96，C3）：6 步序列（基础字段 → 个人代理 → 仅代理策略 → 密钥归属 → 密钥绑定 → 字段规范化与加密应用）单点维护，`hasPersonalProxy` 等入口差异按 `channelWriteMode` 集中判定 |
 | GET /api/channels | 读取渠道及其模型列表（模型管理页数据源） |
 | GET /api/models/catalog | 全局模型目录（启用项，用户点选数据源，只读） |
 | PUT /api/models/bindings | 原子批量加入、移出或重命名渠道模型 |
@@ -1897,7 +1914,7 @@ text/html**（网关型站点对未知路径的 SPA 回退）视为该线路无�
 | 对象 | 语义 |
 |---|---|
 | 密钥 | 同名复用现有（**不覆盖值**，绑定重映射到现有 id）；含明文且无同名 → 加密新建；无明文且无同名 → 悬空（KeysMissing，渠道绑定丢弃） |
-| 渠道 | **同名跳过复用**（不新建副本，`channelIDByOld` 映射到现有渠道 id，令牌绑定据此落位）；无同名 → 新建：keyNames → keyIDs 重映射（去重、≤5），全部悬空 → 强制草稿（enabled=0，ChannelsDrafted）；复用 `validateChannel`/`applyChannelInput`/`validatePersonalProxy` 与手工创建同规则；is_default 落库后清其他默认 |
+| 渠道 | **同名跳过复用**（不新建副本，`channelIDByOld` 映射到现有渠道 id，令牌绑定据此落位）；无同名 → 新建：keyNames → keyIDs 重映射（去重、≤5），全部悬空 → 强制草稿（enabled=0，ChannelsDrafted）；写校验与字段应用统一走 `channelWrite.go` 深模块（`channelWriteImport` 模式，与手工创建/编辑同序列，密钥归属按名称重映射天然成立、类型注入事务内映射，v1.96）；is_default 落库后清其他默认 |
 | 令牌 | **同名跳过**（不新建、不覆盖）；无同名 → 创建：含明文 → 校验 `sk-keyway-` 前缀后按明文重建（KeyEnc 重加密 + KeyPrefix + KeyHash），`key_hash` 全局唯一：文件内重复或库中已存在（他人持有同值令牌）跳过；无明文 → `GenerateGatewayToken` 随机签发；channelIds/channelOrder 按文件内渠道 id 重映射（被跳过的渠道引用丢弃，≤20） |
 
 请求体上限 4MB（`io.LimitReader`），容错 UTF-8 BOM；`app/format/version` 头不符
