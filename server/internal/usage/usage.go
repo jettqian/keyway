@@ -257,7 +257,7 @@ func usdCNYRate(db *gorm.DB) float64 {
 
 // ---------- 查询 ----------
 
-// LogQuery 日志过滤条件
+// LogQuery 日志过滤条件（列表与 CSV 导出共用同一解析与查询口径）
 type LogQuery struct {
 	Page       int
 	PageSize   int
@@ -270,8 +270,9 @@ type LogQuery struct {
 	ClientIP   string // 来源 IP 精确匹配（v1.5.94；空 = 不过滤）
 }
 
-// QueryLogs 查询日志（userID 为 nil 时管理员查全部）
-func QueryLogs(db *gorm.DB, userID *int64, q LogQuery) ([]store.Log, int64, error) {
+// logFilterTx 组装日志查询的共享筛选条件（userID nil = 管理员查全部），
+// 列表（QueryLogs）与 CSV 导出（QueryLogsForExport）必须同口径
+func logFilterTx(db *gorm.DB, userID *int64, q LogQuery) *gorm.DB {
 	tx := db.Model(&store.Log{})
 	if userID != nil {
 		tx = tx.Where("user_id = ?", *userID)
@@ -297,6 +298,12 @@ func QueryLogs(db *gorm.DB, userID *int64, q LogQuery) ([]store.Log, int64, erro
 	if q.ClientIP != "" {
 		tx = tx.Where("client_ip = ?", q.ClientIP)
 	}
+	return tx
+}
+
+// QueryLogs 查询日志（userID 为 nil 时管理员查全部；分页单页上限 100）
+func QueryLogs(db *gorm.DB, userID *int64, q LogQuery) ([]store.Log, int64, error) {
+	tx := logFilterTx(db, userID, q)
 	var total int64
 	if err := tx.Count(&total).Error; err != nil {
 		return nil, 0, err
@@ -312,6 +319,19 @@ func QueryLogs(db *gorm.DB, userID *int64, q LogQuery) ([]store.Log, int64, erro
 		return nil, 0, err
 	}
 	return logs, total, nil
+}
+
+// ExportMaxRows 日志 CSV 导出单次行数上限（按 id DESC 取最新，防超大库拖垮内存）
+const ExportMaxRows = 10000
+
+// QueryLogsForExport 日志导出查询：筛选与列表（QueryLogs）完全同口径（共享
+// logFilterTx），但不做分页截断，按 id DESC 最多返回 ExportMaxRows 行
+func QueryLogsForExport(db *gorm.DB, userID *int64, q LogQuery) ([]store.Log, error) {
+	var logs []store.Log
+	if err := logFilterTx(db, userID, q).Order("id DESC").Limit(ExportMaxRows).Find(&logs).Error; err != nil {
+		return nil, err
+	}
+	return logs, nil
 }
 
 // StatsGroup 分组统计行

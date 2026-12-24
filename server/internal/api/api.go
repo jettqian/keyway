@@ -155,11 +155,8 @@ func (s *Server) validState(state string) bool {
 
 func (s *Server) handlePublicInfo(c *gin.Context) {
 	feishu, _ := s.Store.GetSetting("feishu_enabled")
-	mode, _ := s.Store.GetSetting("register_mode")
-	if mode == "" {
-		mode = "open"
-	}
-	s.ok(c, gin.H{"feishuEnabled": feishu == "1", "registerMode": mode})
+	// 注册策略以 auth 包权威实现为准（空值回退 open），避免展示与实际判断分叉
+	s.ok(c, gin.H{"feishuEnabled": feishu == "1", "registerMode": s.Auth.RegisterMode()})
 }
 
 // RegisterRoutes 会话内路由

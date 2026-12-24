@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"keyway/internal/auth"
 	"keyway/internal/crypto"
 	"keyway/internal/fxrate"
 	"keyway/internal/httpx"
@@ -32,12 +33,11 @@ func hashPassword(p string) (string, error) {
 
 // ---------- 日志 ----------
 
-func (s *Server) handleLogs(c *gin.Context) {
-	u := currentUser(c)
-	q := usage.LogQuery{
-		Page:     queryInt(c, "page", 1),
-		PageSize: queryInt(c, "pageSize", 20),
-	}
+// parseLogQuery 解析日志查询的筛选参数，列表（GET /api/logs）与 CSV 导出
+// （GET /api/logs/export）共用同一解析，保证导出与列表筛选口径完全一致：
+// start/end（YYYY-MM-DD，end 含当天）、channelId、model、clientIp、statusCode、failed
+func parseLogQuery(c *gin.Context) usage.LogQuery {
+	q := usage.LogQuery{}
 	if v := c.Query("start"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
 			q.Start = t.Unix()
@@ -63,6 +63,14 @@ func (s *Server) handleLogs(c *gin.Context) {
 	if v := c.Query("failed"); v == "1" || v == "true" {
 		q.FailedOnly = true
 	}
+	return q
+}
+
+func (s *Server) handleLogs(c *gin.Context) {
+	u := currentUser(c)
+	q := parseLogQuery(c)
+	q.Page = queryInt(c, "page", 1)
+	q.PageSize = queryInt(c, "pageSize", 20)
 	logs, total, err := usage.QueryLogs(s.Store.DB(), &u.ID, q)
 	if err != nil {
 		s.fail(c, http.StatusInternalServerError, "查询失败")
@@ -97,10 +105,11 @@ func (s *Server) handleLogs(c *gin.Context) {
 
 // ---------- 统计 ----------
 
-func (s *Server) handleStats(c *gin.Context) {
-	u := currentUser(c)
+// statsResponse 用户端（本人）与管理端（全员）统计的共享实现：
+// userID nil = 管理端全员视角（FR-M3），非 nil = 用户端本人视角
+func (s *Server) statsResponse(c *gin.Context, userID *int64) {
 	since, until := statsRange(c)
-	st, err := usage.QueryStats(s.Store.DB(), &u.ID, since, until, queryTokenID(c))
+	st, err := usage.QueryStats(s.Store.DB(), userID, since, until, queryTokenID(c))
 	if err != nil {
 		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
@@ -109,15 +118,12 @@ func (s *Server) handleStats(c *gin.Context) {
 	s.ok(c, st)
 }
 
+func (s *Server) handleStats(c *gin.Context) {
+	s.statsResponse(c, &currentUser(c).ID)
+}
+
 func (s *Server) handleAdminStats(c *gin.Context) {
-	since, until := statsRange(c)
-	st, err := usage.QueryStats(s.Store.DB(), nil, since, until, queryTokenID(c))
-	if err != nil {
-		s.fail(c, http.StatusInternalServerError, "查询失败")
-		return
-	}
-	s.fillRecentChannelNames(st)
-	s.ok(c, st)
+	s.statsResponse(c, nil)
 }
 
 // handleExchangeRate GET /api/exchange-rate：当前生效的 USD→CNY 汇率及元信息，
@@ -709,16 +715,12 @@ func (s *Server) settingsDTO() adminSettingsDTO {
 }
 
 func (s *Server) handleAdminSettings(c *gin.Context) {
-	mode, _ := s.Store.GetSetting("register_mode")
-	if mode == "" {
-		mode = "open"
-	}
 	feishuEnabled, _ := s.Store.GetSetting("feishu_enabled")
 	appID, _ := s.Store.GetSetting("feishu_app_id")
 	baseURL, _ := s.Store.GetSetting("feishu_base_url")
 	secretEnc, _ := s.Store.GetSetting("feishu_app_secret")
 	dto := s.settingsDTO()
-	dto.RegisterMode = mode
+	dto.RegisterMode = s.Auth.RegisterMode()
 	dto.FeishuEnabled = feishuEnabled == "1"
 	dto.FeishuAppID = appID
 	dto.FeishuHasSecret = secretEnc != ""
@@ -732,7 +734,7 @@ func (s *Server) handleAdminUpdateSettings(c *gin.Context) {
 		s.fail(c, http.StatusBadRequest, "非法请求体")
 		return
 	}
-	if dto.RegisterMode != "open" && dto.RegisterMode != "invite" && dto.RegisterMode != "closed" {
+	if dto.RegisterMode != auth.RegisterModeOpen && dto.RegisterMode != auth.RegisterModeInvite && dto.RegisterMode != auth.RegisterModeClosed {
 		s.fail(c, http.StatusBadRequest, "registerMode 须为 open/invite/closed")
 		return
 	}

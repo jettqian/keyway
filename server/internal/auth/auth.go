@@ -28,6 +28,27 @@ var (
 
 var usernameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{3,32}$`)
 
+// 注册策略取值（settings.register_mode，FR-A2/FR-A5）
+const (
+	RegisterModeOpen   = "open"   // 开放注册（缺省）
+	RegisterModeInvite = "invite" // 邀请码注册
+	RegisterModeClosed = "closed" // 关闭注册
+)
+
+// RegisterMode 当前生效的注册策略——**唯一权威实现**：常规注册（Register）与
+// 飞书登录自动建号（FeishuCallback）共用同一判断；空值/非法值回退开放注册
+// （历史部署无此 setting；非法值由管理端写入校验拦截，此处兜底不再各自解释，
+// 避免双轨判断分叉）
+func (s *Service) RegisterMode() string {
+	mode, _ := s.store.GetSetting("register_mode")
+	switch mode {
+	case RegisterModeInvite, RegisterModeClosed:
+		return mode
+	default:
+		return RegisterModeOpen
+	}
+}
+
 type Service struct {
 	store      *store.Store
 	secret     string
@@ -104,16 +125,13 @@ func (s *Service) Register(username, password, inviteCode string) (*store.User, 
 	if len(password) < 8 {
 		return nil, "", fmt.Errorf("密码至少 8 位")
 	}
-	mode, _ := s.store.GetSetting("register_mode")
-	if mode == "" {
-		mode = "open"
-	}
-	if mode == "closed" {
+	mode := s.RegisterMode()
+	if mode == RegisterModeClosed {
 		return nil, "", ErrRegisterClosed
 	}
 
 	var invite *store.InviteCode
-	if mode == "invite" {
+	if mode == RegisterModeInvite {
 		if inviteCode == "" {
 			return nil, "", ErrInvalidInvite
 		}

@@ -123,9 +123,9 @@ func (s *Service) FeishuCallback(code, baseURL string) (*store.User, string, err
 		token, err := s.CreateSession(u.ID)
 		return &u, token, err
 	}
-	// 未绑定：注册策略放行才自动建号
-	mode, _ := s.store.GetSetting("register_mode")
-	if mode != "" && mode != "open" {
+	// 未绑定：注册策略放行才自动建号（FR-A5：仅开放注册时自动建号；
+	// 邀请码/关闭模式一律拒绝新用户，与 Register 共用同一权威策略判断）
+	if s.RegisterMode() != RegisterModeOpen {
 		return nil, "", fmt.Errorf("当前注册策略不允许新用户通过飞书登录")
 	}
 	username := feishuUsername(name)

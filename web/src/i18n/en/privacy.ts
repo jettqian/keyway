@@ -11,6 +11,7 @@ export default {
   'privacy.disabled': 'Disabled',
   // L1
   'privacy.l1Title': 'L1 Basic Protection (Header Whitelist)',
+  'privacy.l1Short': 'Basic',
   'privacy.l1Desc': 'Allow only protocol-required headers; strip real client IP (X-Forwarded-* / X-Real-IP / CF-*), User-Agent, Cookie, and custom client device ID headers (X-Device-* / X-Stainless-*, etc.).',
   'privacy.l1Whitelist': 'Enable strict header whitelist',
   'privacy.l1WhitelistHint': 'Only forwards Content-Type, Accept, OpenAI-Beta, anthropic-version, and anthropic-beta.',
@@ -20,6 +21,7 @@ export default {
   'privacy.l1ExtraHeadersPlaceholder': 'e.g. x-custom-trace (auth, Cookie, and IP headers are always blocked)',
   // L2
   'privacy.l2Title': 'L2 Enhanced Protection (Body Metadata & Environment)',
+  'privacy.l2Short': 'Enhanced',
   'privacy.l2Desc': 'Clean non-essential account/session metadata, Claude Code / Codex system environment hints, and JPEG/PNG EXIF/text metadata.',
   'privacy.l2StripMeta': 'Clean Body metadata & user fingerprints',
   'privacy.l2StripMetaHint': 'Remove hostnames, usernames, machine IDs and installation IDs. Use stable aliases per account for user, account, device, session and safety identifiers and cache keys.',
@@ -33,6 +35,7 @@ export default {
   'privacy.l2StripImageHint': 'Losslessly strips EXIF, XMP, IPTC, tEXt, iTXt, zTXt chunks from base64 JPEG/PNG attachments without re-encoding pixels.',
   // L3
   'privacy.l3Title': 'L3 Content Protection (Rule Redaction & Stream Restoration)',
+  'privacy.l3Short': 'Content',
   'privacy.l3Desc': 'Recursively scans messages & tool outputs (skipping thinking signature blocks), replaces secrets/PII with stable per-user {{TYPE_xxxxxxxx}} placeholders (prompt-cache friendly), and restores real values in both streaming and non-streaming responses.',
   'privacy.l3Action': 'Action on match',
   'privacy.actionRedact': 'Redact & Restore (Recommended)',

@@ -337,7 +337,7 @@ const PrivacyPage: React.FC = () => {
         <Col xs={24} md={8}>
           <Card size="small">
             <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-              <Typography.Text strong>L1 · {t('privacy.l1Title').split('（')[0].replace('L1 ', '')}</Typography.Text>
+              <Typography.Text strong>L1 · {t('privacy.l1Short')}</Typography.Text>
               <Tag color={policy.basic.enabled ? 'green' : 'default'}>
                 {policy.basic.enabled ? t('privacy.enabled') : t('privacy.disabled')}
               </Tag>
@@ -352,7 +352,7 @@ const PrivacyPage: React.FC = () => {
         <Col xs={24} md={8}>
           <Card size="small">
             <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-              <Typography.Text strong>L2 · {t('privacy.l2Title').split('（')[0].replace('L2 ', '')}</Typography.Text>
+              <Typography.Text strong>L2 · {t('privacy.l2Short')}</Typography.Text>
               <Tag color={policy.enhanced.enabled ? 'blue' : 'default'}>
                 {policy.enhanced.enabled ? t('privacy.enabled') : t('privacy.disabled')}
               </Tag>
@@ -367,7 +367,7 @@ const PrivacyPage: React.FC = () => {
         <Col xs={24} md={8}>
           <Card size="small">
             <Space style={{ width: '100%', justifyContent: 'space-between' }}>
-              <Typography.Text strong>L3 · {t('privacy.l3Title').split('（')[0].replace('L3 ', '')}</Typography.Text>
+              <Typography.Text strong>L3 · {t('privacy.l3Short')}</Typography.Text>
               <Tag color={policy.content.enabled ? 'purple' : 'default'}>
                 {policy.content.enabled ? `${t('privacy.enabled')} · ${policy.content.action}` : t('privacy.disabled')}
               </Tag>

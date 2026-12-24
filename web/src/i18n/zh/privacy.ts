@@ -11,6 +11,7 @@ export default {
   'privacy.disabled': '未开启',
   // L1
   'privacy.l1Title': 'L1 基础保护（请求头白名单）',
+  'privacy.l1Short': '基础保护',
   'privacy.l1Desc': '仅放行协议必需请求头，彻底剥离真实 IP（X-Forwarded-* / X-Real-IP / CF-*）、User-Agent、Cookie 与客户端自定义设备标识（X-Device-* / X-Stainless-* 等）。',
   'privacy.l1Whitelist': '启用严格请求头白名单',
   'privacy.l1WhitelistHint': '仅放行 Content-Type、Accept、OpenAI-Beta、anthropic-version、anthropic-beta 等协议必需头。',
@@ -20,6 +21,7 @@ export default {
   'privacy.l1ExtraHeadersPlaceholder': '如 x-custom-trace（认证头、Cookie、IP 头始终硬禁止）',
   // L2
   'privacy.l2Title': 'L2 增强保护（请求体元数据与环境清洗）',
+  'privacy.l2Short': '增强保护',
   'privacy.l2Desc': '针对 Claude Code / Codex 等 Agent，清洗请求体中非必要的账号会话指纹、System Prompt 环境特征以及图片 EXIF/文本元数据。',
   'privacy.l2StripMeta': '清理 Body 中的 metadata 与用户指纹',
   'privacy.l2StripMetaHint': '删除主机名、用户名、机器和安装标识。用户、账号、设备、会话、安全标识及缓存键按当前账号替换为稳定别名。',
@@ -33,6 +35,7 @@ export default {
   'privacy.l2StripImageHint': '对请求中的 base64 JPEG / PNG 图片无损剥离 EXIF、XMP、IPTC、tEXt、iTXt、zTXt 等元数据块，保留像素零损。',
   // L3
   'privacy.l3Title': 'L3 内容保护（规则脱敏与流式响应还原）',
+  'privacy.l3Short': '内容保护',
   'privacy.l3Desc': '递归扫描消息与工具调用结果（跳过 thinking 签名块），将敏感值替换为按用户稳定的 {{TYPE_xxxxxxxx}} 占位符（不破坏提示词缓存），回复与流式工具参数中自动换回原值。',
   'privacy.l3Action': '命中后的处理方式',
   'privacy.actionRedact': '脱敏并换回（推荐）',

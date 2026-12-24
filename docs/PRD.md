@@ -1,12 +1,29 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.5.95
-- 日期：2026-12-23
+- 版本：v1.5.96
+- 日期：2026-12-24
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.5.96 **三处实现修复与收敛（止血批）**：
+>   ① **日志 CSV 导出修复丢参与行数截断（FR-L3）**：`GET /api/logs/export` 此前静默忽略
+>   `start` / `end` / `statusCode` / `failed` 筛选参数，且导出 PageSize 超过列表单页上限 100
+>   被回退为 20，导出最多只有最新 20 行；现与列表共用同一筛选参数解析（`parseLogQuery`）
+>   与同一查询实现（`usage.QueryLogsForExport` 共享筛选条件，单次导出上限 10000 行、
+>   按 id DESC 最新在前），导出与列表筛选口径完全一致；用户端/管理端统计与导出
+>   handler 亦收敛为共享实现（仅 userID 全员/本人维度差异）。
+>   ② **注册策略收敛为单一权威实现（FR-A2/FR-A5）**：`register_mode` 的空值回退（→open）
+>   与取值判断收拢为 `auth.RegisterMode()`，常规注册（`Register`）与飞书登录自动建号
+>   （`FeishuCallback`）共用，消除两套判断分叉的隐患（此前 `register_mode` 出现非法值时
+>   常规注册按开放放行、飞书自动建号拒绝的双轨解释）；`/api/auth/public-info` 与管理端
+>   设置回显同步取权威值。飞书自动建号仍仅在开放注册时放行（邀请码/关闭模式仅已绑定
+>   用户可登录），首个管理员引导仍仅密码注册路径——行为与 FR-A5 既有约定一致。
+>   ③ **前端 i18n 修复**：隐私页三级卡片标题改用独立短标题 key（`privacy.l1Short/l2Short/
+>   l3Short`），不再用全角括号切分解析翻译文案（修复英文模式卡片标题冗长串）；ChatGPT
+>   设备码等待文案改用 `t()` 参数化插值 `{sec}`；补齐 en 字典缺失的 3 个「关联价格模型」
+>   key（此前英文模式回退中文）；`web/package.json` 接入 `npm test`（node --test）测试闸门。
 > - v1.5.95 **标准客户端原样透传与错误切换修复**：
 >   ① **默认关闭隐私拦截与改写**：`DefaultPolicy` 及控制台「恢复默认」同步改为默认关闭 L1（请求头白名单与
 >   `User-Agent` 剥离）、L2（`metadata.user_id` 改写、System 环境与图片元数据清洗）和 L3（内容脱敏），

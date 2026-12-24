@@ -596,7 +596,7 @@ const KeysPage: React.FC = () => {
                   <Space size={8}>
                     <Spin size="small" />
                     <Typography.Text type="secondary">
-                      {t('keys.chatgptDeviceWaiting').replace('{sec}', String(deviceInterval))}
+                      {t('keys.chatgptDeviceWaiting', { sec: deviceInterval })}
                     </Typography.Text>
                   </Space>
                 )}

@@ -552,6 +552,83 @@ func TestQueryLogs来源IP过滤(t *testing.T) {
 	}
 }
 
+// TestQueryLogsForExport同口径筛选（v1.5.96）：导出与列表共享 logFilterTx，
+// start/end/channelId/model/statusCode/failed/clientIp 在导出路径同样生效；
+// 且不受列表单页上限 100 截断（此前导出 PageSize 被回退为 20，最多只导 20 行）
+func TestQueryLogsForExport同口径筛选(t *testing.T) {
+	st, err := store.Open(store.Options{DataDir: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	db := st.DB()
+
+	logs := []store.Log{
+		{CreatedAt: 100, UserID: 1, ChannelID: i64p(1), Model: strp("m1"), StatusCode: intp(200), ClientIP: "10.0.0.8"},
+		{CreatedAt: 200, UserID: 1, ChannelID: i64p(2), Model: strp("m2"), StatusCode: intp(500), Error: strp("上游 500"), ClientIP: "10.0.0.8"},
+		{CreatedAt: 300, UserID: 1, ChannelID: i64p(1), Model: strp("m3"), StatusCode: intp(200), ClientIP: "10.0.0.9"},
+		{CreatedAt: 400, UserID: 2, ChannelID: i64p(1), Model: strp("m1"), StatusCode: intp(200), ClientIP: "10.0.0.8"},
+	}
+	for i := range logs {
+		if err := db.Create(&logs[i]).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uid := int64(1)
+	// 组合筛选（时间窗 + 状态码）：仅命中用户 1 的 500 行
+	q := LogQuery{Start: 150, End: 350, StatusCode: intp(500)}
+	got, err := QueryLogsForExport(db, &uid, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].StatusCode == nil || *got[0].StatusCode != 500 {
+		t.Fatalf("导出应仅命中时间窗内的 500 行，实际 %+v", got)
+	}
+	// failedOnly 与 clientIp 在导出路径同样生效
+	got, err = QueryLogsForExport(db, &uid, LogQuery{FailedOnly: true, ClientIP: "10.0.0.8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Error == nil {
+		t.Fatalf("导出 failedOnly+clientIp 应命中 1 条失败行，实际 %+v", got)
+	}
+	// channelId / model 筛选
+	ch := int64(2)
+	got, err = QueryLogsForExport(db, &uid, LogQuery{ChannelID: &ch, Model: "m2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || *got[0].Model != "m2" {
+		t.Fatalf("导出 channelId+model 应命中 1 条 m2，实际 %+v", got)
+	}
+	// 导出不受列表单页上限截断：120 行全部导出，列表默认单页 20、上限 100
+	for i := 0; i < 120; i++ {
+		if err := db.Create(&store.Log{CreatedAt: int64(1000 + i), UserID: 3, ChannelID: i64p(9), Model: strp("mx"), StatusCode: intp(200)}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	uid3 := int64(3)
+	got, err = QueryLogsForExport(db, &uid3, LogQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 120 {
+		t.Fatalf("导出应返回全部 120 行（不受分页截断），实际 %d 行", len(got))
+	}
+	if got[0].CreatedAt < got[119].CreatedAt {
+		t.Fatalf("导出应按 id DESC（最新在前），首行 createdAt=%d 末行=%d", got[0].CreatedAt, got[119].CreatedAt)
+	}
+	// 用户隔离：导出同样按 user_id 隔离
+	got, err = QueryLogsForExport(db, &uid, LogQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("用户 1 导出应仅含本人 3 行，实际 %d 行", len(got))
+	}
+}
+
 // 目录「关联价目」参与计价（v1.5.63，v1.5.64 调整优先级）：**关联价优先于一切名称
 // 直查**（上游名/裸名条目仅作未关联时的兜底）；关联名未定价时回退名称直查
 func TestCatalogAliasPricing(t *testing.T) {

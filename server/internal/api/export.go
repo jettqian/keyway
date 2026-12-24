@@ -30,12 +30,10 @@ func writeCSV(c *gin.Context, filename string, header []string, rows [][]string)
 
 func (s *Server) handleLogsExport(c *gin.Context) {
 	u := currentUser(c)
-	q := usage.LogQuery{Page: 1, PageSize: 10000, Model: c.Query("model"), ClientIP: c.Query("clientIp")}
-	if v := c.Query("channelId"); v != "" {
-		id, _ := strconv.ParseInt(v, 10, 64)
-		q.ChannelID = &id
-	}
-	logs, _, err := usage.QueryLogs(s.Store.DB(), &u.ID, q)
+	// 导出与列表同口径筛选（v1.5.96 修复：此前静默忽略 start/end/statusCode/failed，
+	// 且 PageSize 超过列表单页上限 100 被回退为 20，导出最多只有最新 20 行）
+	q := parseLogQuery(c)
+	logs, err := usage.QueryLogsForExport(s.Store.DB(), &u.ID, q)
 	if err != nil {
 		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
@@ -70,20 +68,17 @@ func (s *Server) handleLogsExport(c *gin.Context) {
 }
 
 func (s *Server) handleStatsExport(c *gin.Context) {
-	exportStatsCSV(c, s, currentUser(c).ID)
+	s.statsExportResponse(c, &currentUser(c).ID)
 }
 
 func (s *Server) handleAdminStatsExport(c *gin.Context) {
-	exportStatsCSV(c, s, 0)
+	s.statsExportResponse(c, nil)
 }
 
-func exportStatsCSV(c *gin.Context, s *Server, userID int64) {
-	var id *int64
-	if userID > 0 {
-		id = &userID
-	}
+// statsExportResponse 统计 CSV 导出共享实现：userID nil = 管理端全员视角
+func (s *Server) statsExportResponse(c *gin.Context, userID *int64) {
 	since, until := statsRange(c)
-	st, err := usage.QueryStats(s.Store.DB(), id, since, until, queryTokenID(c))
+	st, err := usage.QueryStats(s.Store.DB(), userID, since, until, queryTokenID(c))
 	if err != nil {
 		s.fail(c, http.StatusInternalServerError, "查询失败")
 		return
