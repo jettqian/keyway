@@ -8,7 +8,8 @@ import { BellOutlined } from '@ant-design/icons'
 import { useNavigate } from 'react-router-dom'
 import dayjs from 'dayjs'
 import { listCatalogModels, listChannels } from '../api'
-import type { CatalogModel, User } from '../api/types'
+import type { User } from '../api/types'
+import { pendingCatalogModels } from '../pendingCatalog'
 import { useI18n } from '../i18n'
 import type { DictKey } from '../i18n/zh'
 
@@ -58,10 +59,9 @@ function loadReadIds(userId: number): Set<string> {
 // id 取排序后的模型名集合（增删模型都会换 id）；时间取相关模型的最近更新时间。
 async function buildNotifications(t: Translate): Promise<AppNotification[]> {
   const [channelsRes, catalogRes] = await Promise.all([listChannels(), listCatalogModels()])
-  const used = new Set(channelsRes.channels.flatMap((c) => (Array.isArray(c.models) ? c.models : []).map((m) => m.trim())))
-  const pending = catalogRes.models.filter((m: CatalogModel) => !used.has(m.name))
+  const pending = pendingCatalogModels(catalogRes.models, channelsRes.channels)
   if (pending.length === 0) return []
-  const names = pending.map((m) => m.name).sort()
+  const names = pending.map((m) => m.name)
   return [
     {
       id: `new-models:${names.join(',')}`,

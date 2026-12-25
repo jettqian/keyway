@@ -1,6 +1,24 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.97。**租户隔离规则收敛为 store.Tenant 深接口（C1，纯重构）**：
+- 版本：v1.98。**前端第一批 Strong 架构深化（D5+D3+D9+D8 尾项，纯重构）**：
+  ① **错误提示出口收敛（D5）**：新增无 DOM/antd 依赖纯模块
+  `web/src/errorMessage.ts`（`extractErrorMessage`：统一收敛 `Error`/`ApiError` →
+  非空字符串 → 带 `message` 字符串字段的对象 → `fallback` 兜底，纯空白视为无效）与
+  UI 出口 `web/src/reportError.ts`（`reportError`，空文案跳过避免空白 toast）；
+  全站 12 个页面/弹窗散落的 50 处 `message.error((e as Error).message)` 样板全部
+  收敛为 `reportError`；`BackupModal.tsx` 导出错误解析对齐 `api/client.ts` 口径并
+  统一抛 `ApiError` 经 `reportError` 呈现。
+  ② **待添目录模型纯模块（D3）**：抽出 `web/src/pendingCatalog.ts`
+  （`pendingCatalogModels`），统一处理非数组容错、`trim()`、空串过滤、同名去重与
+  稳定字典序排序，供 `NotificationCenter.tsx`（铃铛红点）与 `Models.tsx`（页面横幅）
+  共同消费，消除两处派生分叉。
+  ③ **死上下文清理（D9）与货币文案归位（D8 尾项）**：确认全仓零 `useOutletContext`
+  消费者后移除 `Layout.tsx` 死 `<Outlet context={{ user, setUser }} />`；
+  将 `currency.tsx` 中 `CurrencyToggle` 借用的 `stats.currency*` 3 条 i18n key 归位至
+  `common.currency*`（同步更新 `zh`/`en` 词典）。
+  新增 `web/tests/errorMessage.test.mjs` 与 `web/tests/pendingCatalog.test.mjs`
+  `node:test` 单测覆盖核心与边界场景。
+  前版 v1.97。**租户隔离规则收敛为 store.Tenant 深接口（C1，纯重构）**：
   `server/internal/api` 下散落的 31 处手写 `user_id = ?` 租户过滤
   （resources / backup / breakers / logs / model_bindings）与 4 处各自实现的
   批量归属校验（`ownsKeys`/`keyKinds`/令牌渠道限定两处 count）收敛为唯一

@@ -24,6 +24,7 @@ import { listChannels, createChannel, updateChannel, deleteChannel, listKeys, te
 import type { ChannelTestResult } from '../api'
 import type { Channel, ChannelInput, ApiKey, CatalogModel, ChannelTemplate, BreakerInfo } from '../api/types'
 import { fmtMs } from '../format'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 import ModelTags from '../components/ModelTags'
 
@@ -77,7 +78,7 @@ const ChannelsPage: React.FC = () => {
         setTemplates(tpl.templates)
         setBreakers(brk.breakers)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
 
@@ -206,7 +207,7 @@ const ChannelsPage: React.FC = () => {
       setModalOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -223,7 +224,7 @@ const ChannelsPage: React.FC = () => {
     } catch (e) {
       if (testSeq.current !== seq) return
       setTestResults(null)
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       if (testSeq.current === seq) setTesting(false)
     }
@@ -257,7 +258,7 @@ const ChannelsPage: React.FC = () => {
       message.success(c.enabled ? t('channels.disabledNotice') : t('channels.enabledNextRequest'))
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -269,7 +270,7 @@ const ChannelsPage: React.FC = () => {
       const r = await listBreakers()
       setBreakers(r.breakers)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

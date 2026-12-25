@@ -1,12 +1,22 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.6.3
-- 日期：2026-12-24
+- 版本：v1.6.4
+- 日期：2026-12-25
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.6.4 **前端第一批 Strong 架构深化（D5+D3+D9+D8 尾项，纯重构）**：
+>   ① 错误提示出口收敛：`web/src/errorMessage.ts`（纯函数 `extractErrorMessage`）与
+>   `web/src/reportError.ts`（`reportError`）统一全站失败提示口径，12 个前端文件散落的
+>   50 处 `message.error((e as Error).message)` 收敛为单点调用，`BackupModal` 导出/导入
+>   统一走 `ApiError` / `reportError`；
+>   ② 待添目录模型单点派生：新增纯模块 `web/src/pendingCatalog.ts`（`pendingCatalogModels`），
+>   `NotificationCenter` 与 `Models` 页共同消费，统一 `trim()`/去重/空串过滤/排序口径；
+>   ③ 删除 `Layout.tsx` 零消费者的死 `Outlet context`，并将 `currency.tsx` 借用的
+>   `stats.currency*` 3 条文案归位至 `common.currency*`（中英同步）。对外界面与行为不变；
+>   新增 `node:test` 单测覆盖 `extractErrorMessage` 与 `pendingCatalogModels`。详见 DESIGN v1.98。
 > - v1.6.3 **租户隔离规则收敛为 store.Tenant 深接口（C1，纯重构，安全加固）**：
 >   控制台 api 层散落的 31 处手写 `user_id = ?` 租户过滤与 4 处批量归属校验
 >   收敛为 `internal/store/tenant.go` 唯一入口（`ForUser` / 事务内 `ForUserTx`），

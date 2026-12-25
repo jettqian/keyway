@@ -43,6 +43,7 @@ import type {
   PrivacyPreviewResult,
 } from '../api/types'
 import { formatDateTime } from '../format'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 const DEFAULT_POLICY: PrivacyPolicy = {
@@ -212,7 +213,7 @@ const PrivacyPage: React.FC = () => {
         setPolicy(p)
         syncDrafts(p)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [syncDrafts])
 
@@ -220,7 +221,7 @@ const PrivacyPage: React.FC = () => {
     setAuditLoading(true)
     getPrivacyEvents()
       .then((r) => setAudit(r))
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setAuditLoading(false))
   }, [])
 
@@ -252,7 +253,7 @@ const PrivacyPage: React.FC = () => {
       syncDrafts(r.policy)
       message.success(t('privacy.saved'))
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSaving(false)
     }
@@ -272,7 +273,7 @@ const PrivacyPage: React.FC = () => {
       const r = await testPrivacy({ text: tryText, isJson: tryJson, policy: previewPolicy })
       setTryRes(r.result)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setTryBusy(false)
     }

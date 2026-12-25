@@ -3,6 +3,7 @@ import { Card, Form, Input, Button, message, Typography } from 'antd'
 import { GithubOutlined } from '@ant-design/icons'
 import { Link, useNavigate } from 'react-router-dom'
 import { register } from '../api'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 import { GITHUB_URL } from '../constants'
 
@@ -18,7 +19,7 @@ const RegisterPage: React.FC = () => {
       message.success(t('register.success'))
       nav('/login')
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }

@@ -35,6 +35,7 @@ import {
 import type { ApiKey, DeviceLoginSession, OAuthProxyOptions, PublicProxy } from '../api/types'
 import { copyText } from '../copy'
 import { formatDateTime } from '../format'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 const PROXY_DIRECT = 'direct'
@@ -104,7 +105,7 @@ const KeysPage: React.FC = () => {
     setLoading(true)
     listKeys()
       .then((r) => setKeys(r.keys))
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
 
@@ -142,7 +143,7 @@ const KeysPage: React.FC = () => {
       setModalOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -199,7 +200,7 @@ const KeysPage: React.FC = () => {
         } catch (e) {
           stopDevicePolling()
           setDeviceStatus('idle')
-          message.error((e as Error).message)
+          reportError(e)
         }
       }, delaySec * 1000)
     },
@@ -217,7 +218,7 @@ const KeysPage: React.FC = () => {
       setDeviceStatus('polling')
       schedulePoll(sess.sessionId, sec)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setWizardBusy(false)
     }
@@ -234,7 +235,7 @@ const KeysPage: React.FC = () => {
         setAuthUrl(r.authUrl)
         setWizardStep(0)
       } catch (e) {
-        message.error((e as Error).message)
+        reportError(e)
       } finally {
         setWizardBusy(false)
       }
@@ -250,7 +251,7 @@ const KeysPage: React.FC = () => {
         target = r.authUrl
         setAuthUrl(target)
       } catch (e) {
-        message.error((e as Error).message)
+        reportError(e)
         return
       } finally {
         setWizardBusy(false)
@@ -272,7 +273,7 @@ const KeysPage: React.FC = () => {
       closeChatGPTWizard()
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setWizardBusy(false)
     }
@@ -291,7 +292,7 @@ const KeysPage: React.FC = () => {
       setClaudeStep(0)
       setClaudeOpen(true)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setClaudeBusy(false)
     }
@@ -314,7 +315,7 @@ const KeysPage: React.FC = () => {
       setClaudeOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setClaudeBusy(false)
     }
@@ -328,7 +329,7 @@ const KeysPage: React.FC = () => {
       message.success(t('keys.refreshSuccess'))
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -455,7 +456,7 @@ const KeysPage: React.FC = () => {
                       message.success(k.status === 1 ? t('keys.disableSuccess') : t('keys.enableSuccess'))
                       refresh()
                     } catch (e) {
-                      message.error((e as Error).message)
+                      reportError(e)
                     }
                   }}
                 >

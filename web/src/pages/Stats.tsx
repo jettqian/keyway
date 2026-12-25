@@ -1,5 +1,5 @@
 import React from 'react'
-import { Button, Card, Col, DatePicker, Empty, Row, Select, Statistic, Table, Tag, Tooltip, message } from 'antd'
+import { Button, Card, Col, DatePicker, Empty, Row, Select, Statistic, Table, Tag, Tooltip } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import type { Dayjs } from 'dayjs'
 import dayjs from 'dayjs'
@@ -11,6 +11,7 @@ import LinksTable from '../components/LinksTable'
 import { CurrencyToggle } from '../currency'
 import { formatDateTime, fmtInt, fmtTokens } from '../format'
 import { useStatsRange } from '../statsRange'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 import type { DictKey } from '../i18n/zh'
 
@@ -45,7 +46,7 @@ const StatsPage: React.FC = () => {
         setData(st)
         setLinks(lk.links)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [range, tokenId])
 

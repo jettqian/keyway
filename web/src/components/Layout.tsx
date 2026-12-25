@@ -193,7 +193,7 @@ export const ConsoleLayout: React.FC = () => {
             </Dropdown>
           </Header>
           <Content className="console-content">
-            <Outlet context={{ user, setUser }} />
+            <Outlet />
           </Content>
         </AntLayout>
         <Drawer

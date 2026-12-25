@@ -30,6 +30,7 @@ import {
 } from '../api'
 import type { User, ModelPricing, PricingSource, Proxy, ChannelTemplate, CatalogModel, StatsResponse, StatsGroup, AdminSettings, LinkStat } from '../api/types'
 import { formatDateTime, fmtInt, fmtTokens, fmtPrice } from '../format'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 import CatalogPrice from '../components/CatalogPrice'
 import LinksTable from '../components/LinksTable'
@@ -48,7 +49,7 @@ const UsersTab: React.FC = () => {
     setLoading(true)
     adminUsers()
       .then((r) => setUsers(r.users))
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
   React.useEffect(refresh, [refresh])
@@ -126,7 +127,7 @@ const PricingTab: React.FC = () => {
         setSources(p.sources ?? [])
         setCatalogNames(new Set(m.models.map((c) => c.pricingModel || c.name)))
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
   React.useEffect(refresh, [refresh])
@@ -173,7 +174,7 @@ const PricingTab: React.FC = () => {
       setModalOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
   const exportJSON = () => {
@@ -225,7 +226,7 @@ const PricingTab: React.FC = () => {
       message.success(warnings?.length ? head + t('admin.warningsSuffix', { warnings: warnings.join(sep) }) : head)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSyncing(false)
     }
@@ -412,7 +413,7 @@ const ProxiesTab: React.FC = () => {
     setLoading(true)
     adminProxies()
       .then((r) => setProxies(r.proxies))
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
   React.useEffect(refresh, [refresh])
@@ -440,7 +441,7 @@ const ProxiesTab: React.FC = () => {
       setModalOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
   return (
@@ -517,7 +518,7 @@ const CatalogModelsTab: React.FC = () => {
         setModels(m.models)
         setPricingList(p.pricing)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
   React.useEffect(refresh, [refresh])
@@ -568,7 +569,7 @@ const CatalogModelsTab: React.FC = () => {
       setModalOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
   return (
@@ -683,7 +684,7 @@ const TemplatesTab: React.FC = () => {
         setTemplates(tpl.templates)
         setCatalog(m.models)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
   React.useEffect(refresh, [refresh])
@@ -726,7 +727,7 @@ const TemplatesTab: React.FC = () => {
       setModalOpen(false)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
   return (
@@ -865,7 +866,7 @@ const StatsTab: React.FC = () => {
         setData(st)
         setLinks(lk.links)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [range])
 
@@ -967,7 +968,7 @@ const SettingsTab: React.FC = () => {
         })
         setHasSecret(r.settings.feishuHasSecret ?? false)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [form])
 
@@ -985,7 +986,7 @@ const SettingsTab: React.FC = () => {
         message.success(t('admin.rateFetched', { rate: res.rate }))
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setSyncing(false)
     }
@@ -1004,7 +1005,7 @@ const SettingsTab: React.FC = () => {
           if (v.exchangeRateMode === 'auto') await doSync(true)
           else message.success(t('admin.saved'))
         } catch (e) {
-          message.error((e as Error).message)
+          reportError(e)
         } finally {
           setSaving(false)
         }

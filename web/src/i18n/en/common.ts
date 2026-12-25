@@ -40,4 +40,7 @@ export default {
   'common.githubStar': 'Open source — star us on GitHub',
   'common.requestFailed': 'Request failed ({status})',
   'common.allModelsCount': '{count} models in total',
+  'common.currencyTip': 'Display currency for estimated cost; CNY converts at the current rate (display only, stats remain USD-based)',
+  'common.currencyCnyTip': 'Costs converted at 1 USD = {rate} CNY ({source}, updated {time}); unit prices and CSV export remain in USD',
+  'common.currencyManual': 'manual',
 }

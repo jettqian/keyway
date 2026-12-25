@@ -41,4 +41,7 @@ export default {
   'common.githubStar': '开源项目，欢迎 Star 支持',
   'common.requestFailed': '请求失败（{status}）',
   'common.allModelsCount': '共 {count} 个模型',
+  'common.currencyTip': '费用估算展示货币；切换为 CNY 后按当前生效汇率折算（仅展示，统计口径不变）',
+  'common.currencyCnyTip': '费用按 1 USD = {rate} CNY 折算（{source}，更新于 {time}）；价目单价与导出 CSV 仍为美元',
+  'common.currencyManual': '固定值',
 }

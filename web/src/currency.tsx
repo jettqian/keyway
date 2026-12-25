@@ -73,12 +73,12 @@ export const CurrencyToggle: React.FC = () => {
   const { currency, setCurrency, rate } = useCurrency()
   const tip =
     currency === 'cny' && rate
-      ? t('stats.currencyCnyTip', {
+      ? t('common.currencyCnyTip', {
           rate: rate.rate,
-          source: rate.mode === 'manual' ? t('stats.currencyManual') : rate.source ?? '—',
+          source: rate.mode === 'manual' ? t('common.currencyManual') : rate.source ?? '—',
           time: rate.updatedAt ? formatDateTime(rate.updatedAt) : '—',
         })
-      : t('stats.currencyTip')
+      : t('common.currencyTip')
   return (
     <Tooltip title={tip}>
       <Segmented

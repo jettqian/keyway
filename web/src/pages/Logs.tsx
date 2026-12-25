@@ -1,11 +1,12 @@
 import React from 'react'
-import { Table, Select, Input, InputNumber, Popover, Segmented, Typography, message } from 'antd'
+import { Table, Select, Input, InputNumber, Popover, Segmented, Typography } from 'antd'
 import { RightOutlined } from '@ant-design/icons'
 import { listLogs, listChannels, listKeys } from '../api'
 import type { LogEntry, Channel, ApiKey } from '../api/types'
 import Money from '../components/Money'
 import LineUrl from '../components/LineUrl'
 import { formatDateTime, fmtInt, fmtMs } from '../format'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 const LogsPage: React.FC = () => {
@@ -27,7 +28,7 @@ const LogsPage: React.FC = () => {
         setLogs(r.logs)
         setTotal(r.total)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [page, pageSize, failedOnly, filter])
 

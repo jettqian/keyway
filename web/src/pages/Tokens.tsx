@@ -10,6 +10,7 @@ import type { GatewayToken, Channel } from '../api/types'
 import { formatDateTime } from '../format'
 import { copyText } from '../copy'
 import { liveTokenChannels } from './tokenChannels'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 // 渠道行样式（渠道面板列表行）
@@ -112,7 +113,7 @@ const TokenChannels: React.FC<{ token: GatewayToken; channels: Channel[]; onSave
     } catch (e) {
       setIds(prevIds)
       setOrder(prevOrder)
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -218,7 +219,7 @@ const TokensPage: React.FC = () => {
         setTokens(t.tokens)
         setChannels(c.channels)
       })
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
 
@@ -243,7 +244,7 @@ const TokensPage: React.FC = () => {
       setCreated(r.plaintext)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -256,7 +257,7 @@ const TokensPage: React.FC = () => {
       setRenaming(null)
       message.success(t('common.updated'))
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -285,7 +286,7 @@ const TokensPage: React.FC = () => {
         message.error(t('tokens.copyFailed'))
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

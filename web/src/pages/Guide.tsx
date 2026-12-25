@@ -4,6 +4,7 @@ import { CopyOutlined, RobotOutlined } from '@ant-design/icons'
 import { listTokens, revealToken } from '../api'
 import type { GatewayToken } from '../api/types'
 import { copyText } from '../copy'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 type TFunc = ReturnType<typeof useI18n>['t']
@@ -236,7 +237,7 @@ const AIHelpCard: React.FC<{ origin: string }> = ({ origin }) => {
         setPreviewOpen(['preview'])
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setCopying(false)
     }

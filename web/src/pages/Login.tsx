@@ -3,6 +3,7 @@ import { Card, Form, Input, Button, message, Typography, Divider } from 'antd'
 import { GithubOutlined } from '@ant-design/icons'
 import { Link, useNavigate } from 'react-router-dom'
 import { login, publicInfo, feishuLoginUrl } from '../api'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 import { GITHUB_URL } from '../constants'
 
@@ -25,7 +26,7 @@ const LoginPage: React.FC = () => {
       message.success(t('login.success'))
       nav('/')
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setLoading(false)
     }
@@ -40,7 +41,7 @@ const LoginPage: React.FC = () => {
         message.error(t('login.feishuNotConfigured'))
       }
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 

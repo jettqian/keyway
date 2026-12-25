@@ -6,6 +6,8 @@ import { listChannels, updateModelBindings, listCatalogModels } from '../api'
 import type { Channel, CatalogModel } from '../api/types'
 import CatalogPrice from '../components/CatalogPrice'
 import { emitNotificationsRefresh } from '../components/NotificationCenter'
+import { pendingCatalogModels } from '../pendingCatalog'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 interface ModelRow {
@@ -47,7 +49,7 @@ const MyModelsTab: React.FC<{ channels: Channel[]; loading: boolean; refresh: ()
       setRenaming(null)
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -57,7 +59,7 @@ const MyModelsTab: React.FC<{ channels: Channel[]; loading: boolean; refresh: ()
       message.success(t('models.removedFromAll'))
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     }
   }
 
@@ -156,7 +158,7 @@ const CatalogTab: React.FC<{ channels: Channel[]; loading: boolean; refresh: () 
       emitNotificationsRefresh()
       refresh()
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setBindingSaving(false)
     }
@@ -237,7 +239,7 @@ const ModelsPage: React.FC = () => {
     setLoading(true)
     listChannels()
       .then((r) => setChannels(r.channels))
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setLoading(false))
   }, [])
 
@@ -245,12 +247,11 @@ const ModelsPage: React.FC = () => {
   React.useEffect(() => {
     listCatalogModels()
       .then((r) => setCatalog(r.models))
-      .catch((e) => message.error((e as Error).message))
+      .catch(reportError)
       .finally(() => setCatLoading(false))
   }, [])
 
-  const usedModels = React.useMemo(() => new Set(channels.flatMap((channel) => channel.models ?? [])), [channels])
-  const pendingModels = catalog.filter((model) => !usedModels.has(model.name))
+  const pendingModels = React.useMemo(() => pendingCatalogModels(catalog, channels), [catalog, channels])
 
   return (
     <div>

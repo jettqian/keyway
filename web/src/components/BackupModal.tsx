@@ -3,7 +3,9 @@ import dayjs from 'dayjs'
 import { Modal, Tabs, Radio, Alert, Button, Upload, message, Space, Typography, Table } from 'antd'
 import { DownloadOutlined, InboxOutlined, ImportOutlined } from '@ant-design/icons'
 import { importConfig } from '../api'
+import { ApiError } from '../api/client'
 import type { ConfigImportResult } from '../api/types'
+import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
 // 用户配置备份弹窗：导出（完整/纯结构双模式）与导入（合并模式）
@@ -24,7 +26,8 @@ const BackupModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, o
     }
   }, [open])
 
-  // 导出为文件下载：GET 无需 CSRF 头，手动 fetch 拿 blob（client 封装按 JSON 解析，不适用）
+  // 导出为文件下载：GET 无需 CSRF 头，手动 fetch 拿 blob（client 封装按 JSON 解析，不适用）；
+  // 错误解析与 client 同口径（data.error.message → data.message → HTTP 状态码），统一抛 ApiError
   const doExport = async () => {
     setExporting(true)
     try {
@@ -33,11 +36,11 @@ const BackupModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, o
         let msg = `HTTP ${resp.status}`
         try {
           const data = await resp.json()
-          msg = data?.message || msg
+          msg = data?.error?.message || data?.message || msg
         } catch {
           /* 保持状态码兜底 */
         }
-        throw new Error(msg)
+        throw new ApiError(msg, resp.status)
       }
       const blob = await resp.blob()
       const url = URL.createObjectURL(blob)
@@ -49,7 +52,7 @@ const BackupModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, o
       a.remove()
       URL.revokeObjectURL(url)
     } catch (e) {
-      message.error((e as Error).message || t('backup.exportFailed'))
+      reportError(e, t('backup.exportFailed'))
     } finally {
       setExporting(false)
     }
@@ -74,7 +77,7 @@ const BackupModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, o
       const r = await importConfig(parsed)
       setResult(r.result)
     } catch (e) {
-      message.error((e as Error).message)
+      reportError(e)
     } finally {
       setImporting(false)
     }
