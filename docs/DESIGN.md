@@ -1,6 +1,38 @@
 # Keyway 技术方案（DESIGN）
 
-- 版本：v1.98。**前端第一批 Strong 架构深化（D5+D3+D9+D8 尾项，纯重构）**：
+- 版本：v1.99。**前端第二批 Strong 架构深化（D1+D2+D4+D7，纯重构，全仓 17 个
+  Strong 候选 100% 收官）**：
+  ① **统计视图深模块与时间范围归位（D1+D2）**：新增共享统计视图
+  `web/src/components/StatsView.tsx`（`useStatsQuery` 统一区间持久化/序列化/
+  双接口并发/loading/错误上报，`StatsRangePicker` / `StatsSummaryCard` /
+  `StatsGroupTable` / `StatsLinksCard` 按 `mode: 'user' | 'admin'` 选择文案与
+  差异行为），用户统计页 `Stats.tsx` 与管理端 `Admin.tsx` StatsTab 均退化为
+  薄调用方（Admin.tsx 1116→1048 行），彻底删除 Admin→Stats 的页面间 import；
+  `web/src/statsRange.ts` 归口全部日期区间逻辑（新增 `rangeQuery` 序列化、
+  `parseSavedRange` 反解、`rangePresetDefs`/`buildRangePresets` 快捷预设），
+  消除 4 处散落的 `format('YYYY-MM-DD')`；两端字段顺序、格式化、筛选与交互
+  行为完全不变。
+  ② **渠道字段↔表单↔入参纯映射模块（D4）**：新增零 React/antd 依赖的
+  `web/src/channelForm.ts`（`emptyChannelForm` / `channelToForm` /
+  `templateToChannelForm` / `formToChannelInput` / `channelToInput`，及管理端
+  模板侧 `emptyTemplateForm` / `templateToForm` / `formToTemplateInput`），
+  收拢 `Channels.tsx` 的 emptyInput/applyTemplate/openEdit/submit/
+  channelToInput 五处及 `Admin.tsx` TemplatesTab 映射，新建/编辑/套用模板/
+  复制/启停切换全部经单一模块流转，杜绝 proxyPolicy、pricingMode、cnyRatio、
+  priceMultiplier、modelMapping 等字段静默丢失。
+  ③ **组件纯业务规则抽离（D7）**：`LinksTable` 的质量分级/分组排序/延迟基准/
+  着色规则抽为 `web/src/linksRules.ts`（`gradeLink`/`buildLinkRows`/
+  `latencyColor`/`errorRateTagColor`/`MIN_SAMPLES`）；`Money` 的 USD/CNY
+  折算与分层格式化抽为 `web/src/moneyFormat.ts`（`resolveCostParts`）；
+  `BackupModal` 的导入结果行映射抽为 `web/src/backupSummary.ts`
+  （`buildImportSummaryRows`）；三组件只保留渲染与文案翻译，UI 效果与 i18n
+  文案不变。
+  新增 `web/tests/` 下 5 个 `node:test` 单测（statsRange / channelForm /
+  linksRules / moneyFormat / backupSummary），覆盖序列化反解与回退边界、
+  channel↔form↔input 往返无丢字段、模板装载、健康分级与排序基准阈值、
+  币种折算与精度、导入结果条目映射。`npm test` 38/38 与
+  `tsc -b && vite build` 全绿。
+  前版 v1.98。**前端第一批 Strong 架构深化（D5+D3+D9+D8 尾项，纯重构）**：
   ① **错误提示出口收敛（D5）**：新增无 DOM/antd 依赖纯模块
   `web/src/errorMessage.ts`（`extractErrorMessage`：统一收敛 `Error`/`ApiError` →
   非空字符串 → 带 `message` 字符串字段的对象 → `fallback` 兜底，纯空白视为无效）与

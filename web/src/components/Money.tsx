@@ -1,12 +1,13 @@
 import React from 'react'
-import { fmtCostParts, fmtPrice } from '../format'
+import { fmtPrice } from '../format'
 import { useCurrency } from '../currency'
+import { resolveCostParts } from '../moneyFormat'
 
 /**
  * 货币展示（用户页与管理员页共用）：$ 符号小一号、弱色，数字主体突出。
  * - mode="price"：价目口径，fmtPrice 自适应精度（3 → 3、0.27 → 0.27），恒为 USD（单价是模型属性）
  * - mode="cost"：费用口径，固定 4 位小数（表格列内可比），big 模式下额外弱化小数拖尾；
- *   跟随全局货币切换——CNY 按 /api/exchange-rate 汇率折算（仅展示层，汇率未就绪时回退 USD）
+ *   跟随全局货币切换——CNY 折算纯规则见 moneyFormat（汇率未就绪时回退 USD）
  */
 const Money: React.FC<{
   value: number | null | undefined
@@ -23,9 +24,7 @@ const Money: React.FC<{
       </span>
     )
   }
-  const cny = currency === 'cny' && rate != null && rate.rate > 0
-  const converted = cny && value != null && Number.isFinite(value) ? value * rate.rate : value
-  const p = fmtCostParts(converted, cny ? '¥' : '$')
+  const p = resolveCostParts(value, currency, rate?.rate)
   if (!p) return <span className="text-tertiary">—</span>
   return (
     <span className={`money${big ? ' money-big' : ''}`}>

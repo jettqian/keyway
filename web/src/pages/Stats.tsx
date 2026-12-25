@@ -1,56 +1,29 @@
 import React from 'react'
-import { Button, Card, Col, DatePicker, Empty, Row, Select, Statistic, Table, Tag, Tooltip } from 'antd'
+import { Button, Card, Col, Empty, Row, Select, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
-import type { Dayjs } from 'dayjs'
-import dayjs from 'dayjs'
 import { listTokens, myStats, myStatsLinks } from '../api'
-import type { GatewayToken, LatestUsage, LinkStat, StatsResponse, StatsGroup } from '../api/types'
-import Money from '../components/Money'
+import type { GatewayToken, LatestUsage } from '../api/types'
 import LineUrl from '../components/LineUrl'
-import LinksTable from '../components/LinksTable'
 import { CurrencyToggle } from '../currency'
-import { formatDateTime, fmtInt, fmtTokens } from '../format'
-import { useStatsRange } from '../statsRange'
-import { reportError } from '../reportError'
+import { formatDateTime } from '../format'
 import { useI18n } from '../i18n'
-import type { DictKey } from '../i18n/zh'
+import { StatsGroupTable, StatsLinksCard, StatsRangePicker, StatsSummaryCard, useStatsQuery } from '../components/StatsView'
 
-// 快捷时间项 label：随语言切换渲染，供本页与 Admin 页共享
-const LocaleText: React.FC<{ k: DictKey }> = ({ k }) => {
-  const { t } = useI18n()
-  return <>{t(k)}</>
-}
-
-// 快捷时间项（自然日口径）
-export const rangePresets: { label: React.ReactNode; value: [Dayjs, Dayjs] }[] = [
-  { label: <LocaleText k="stats.today" />, value: [dayjs(), dayjs()] },
-  { label: <LocaleText k="stats.yesterday" />, value: [dayjs().subtract(1, 'day'), dayjs().subtract(1, 'day')] },
-  { label: <LocaleText k="stats.last7Days" />, value: [dayjs().subtract(6, 'day'), dayjs()] },
-  { label: <LocaleText k="stats.last30Days" />, value: [dayjs().subtract(29, 'day'), dayjs()] },
-]
-
+// 我的统计：查询、汇总指标带、分组明细与链路状态均复用 StatsView 共享视图，
+// 本页仅保留用户侧独有部分——令牌下拉筛选与「最近请求」明细
 const StatsPage: React.FC = () => {
   const { t } = useI18n()
-  const [range, setRange] = useStatsRange()
   const [tokenId, setTokenId] = React.useState<number | undefined>(undefined)
   const [tokens, setTokens] = React.useState<GatewayToken[]>([])
-  const [data, setData] = React.useState<StatsResponse | null>(null)
-  const [links, setLinks] = React.useState<LinkStat[]>([])
-  const [loading, setLoading] = React.useState(true)
 
-  const refresh = React.useCallback(() => {
-    setLoading(true)
-    const q = { start: range[0].format('YYYY-MM-DD'), end: range[1].format('YYYY-MM-DD'), tokenId }
-    Promise.all([myStats(q), myStatsLinks(q)])
-      .then(([st, lk]) => {
-        setData(st)
-        setLinks(lk.links)
-      })
-      .catch(reportError)
-      .finally(() => setLoading(false))
-  }, [range, tokenId])
-
-  React.useEffect(refresh, [refresh])
+  const { range, setRange, loading, data, links, refresh } = useStatsQuery(
+    (q) =>
+      Promise.all([myStats({ ...q, tokenId }), myStatsLinks({ ...q, tokenId })]).then(([stats, lk]) => ({
+        stats,
+        links: lk.links,
+      })),
+    [tokenId],
+  )
 
   // 令牌下拉数据源（含已吊销令牌——吊销前可能已有历史用量）
   React.useEffect(() => {
@@ -58,38 +31,6 @@ const StatsPage: React.FC = () => {
       .then((r) => setTokens(r.tokens))
       .catch(() => {})
   }, [])
-
-  const groupColumns = (dimName: string) => [
-    { title: dimName, dataIndex: 'dim' },
-    {
-      title: t('stats.requests'),
-      dataIndex: 'requests',
-      align: 'right' as const,
-      render: (v: number) => fmtInt(v),
-      sorter: (a: StatsGroup, b: StatsGroup) => a.requests - b.requests,
-    },
-    {
-      title: t('stats.inputTokens'),
-      dataIndex: 'promptTokens',
-      align: 'right' as const,
-      render: (v: number) => fmtInt(v),
-      sorter: (a: StatsGroup, b: StatsGroup) => a.promptTokens - b.promptTokens,
-    },
-    {
-      title: t('stats.outputTokens'),
-      dataIndex: 'completionTokens',
-      align: 'right' as const,
-      render: (v: number) => fmtInt(v),
-      sorter: (a: StatsGroup, b: StatsGroup) => a.completionTokens - b.completionTokens,
-    },
-    {
-      title: t('stats.estCost'),
-      dataIndex: 'cost',
-      render: (v: number) => <Money value={v} mode="cost" />,
-      align: 'right' as const,
-      sorter: (a: StatsGroup, b: StatsGroup) => a.cost - b.cost,
-    },
-  ]
 
   return (
     <div>
@@ -107,37 +48,11 @@ const StatsPage: React.FC = () => {
             }))}
             onChange={(v) => setTokenId(v)}
           />
-          <DatePicker.RangePicker
-            value={range}
-            onChange={(v) => {
-              if (v && v[0] && v[1]) setRange([v[0], v[1]])
-            }}
-            disabledDate={(d) => d.isAfter(dayjs(), 'day')}
-            presets={rangePresets}
-            allowClear={false}
-          />
+          <StatsRangePicker value={range} onChange={setRange} />
           <Button icon={<ReloadOutlined />} onClick={refresh} loading={loading}>{t('stats.refresh')}</Button>
         </div>
       </div>
-      <Card loading={loading} style={{ marginBottom: 16 }}>
-        <div className="stat-strip">
-          <div className="stat-cell">
-            <Statistic title={t('stats.requests')} value={fmtInt(data?.summary.requests ?? 0)} />
-          </div>
-          <div className="stat-cell">
-            <Statistic title={t('stats.errorRate')} value={data?.summary.errorRate ?? 0} suffix="%" precision={2} />
-          </div>
-          <div className="stat-cell">
-            <Tooltip title={t('stats.tokensTooltip', { input: fmtInt(data?.summary.promptTokens ?? 0), output: fmtInt(data?.summary.completionTokens ?? 0) })}>
-              <Statistic title={t('stats.tokensInOut')} value={`${fmtTokens(data?.summary.promptTokens ?? 0)} / ${fmtTokens(data?.summary.completionTokens ?? 0)}`} />
-            </Tooltip>
-          </div>
-          <div className="stat-cell">
-            <Statistic title={t('stats.estCost')} value={data?.summary.cost ?? 0} formatter={(v) => <Money value={v as number} mode="cost" big />} />
-            {data?.summary.unpriced ? <span className="stat-note">{t('stats.partiallyUnpriced')}</span> : null}
-          </div>
-        </div>
-      </Card>
+      <StatsSummaryCard mode="user" summary={data?.summary} loading={loading} />
       <Card title={t('stats.recent')} loading={loading} style={{ marginBottom: 16 }}>
         {data?.recent?.length ? (
           <Table<LatestUsage>
@@ -192,31 +107,21 @@ const StatsPage: React.FC = () => {
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('stats.emptyRecent')} />
         )}
       </Card>
-      <Card
-        title={t('stats.links')}
-        loading={loading}
-        style={{ marginBottom: 16 }}
-      >
-        {links.length ? (
-          <LinksTable links={links} />
-        ) : (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('stats.emptyLinks')} />
-        )}
-      </Card>
+      <StatsLinksCard mode="user" links={links} loading={loading} />
       <Row gutter={16}>
         <Col xs={24} span={12}>
           <Card title={t('stats.byChannel')} loading={loading}>
-            <Table<StatsGroup> rowKey="dim" size="small" pagination={false} scroll={{ x: 'max-content' }} dataSource={data?.byChannel ?? []} columns={groupColumns(t('stats.channel'))} />
+            <StatsGroupTable mode="user" dimName={t('stats.channel')} groups={data?.byChannel ?? []} />
           </Card>
         </Col>
         <Col xs={24} span={12}>
           <Card title={t('stats.byModel')} loading={loading}>
-            <Table<StatsGroup> rowKey="dim" size="small" pagination={false} scroll={{ x: 'max-content' }} dataSource={data?.byModel ?? []} columns={groupColumns(t('common.model'))} />
+            <StatsGroupTable mode="user" dimName={t('common.model')} groups={data?.byModel ?? []} />
           </Card>
         </Col>
       </Row>
       <Card title={t('stats.byKey')} loading={loading} style={{ marginTop: 16 }}>
-        <Table<StatsGroup> rowKey="dim" size="small" pagination={false} scroll={{ x: 'max-content' }} dataSource={data?.byKey ?? []} columns={groupColumns(t('stats.key'))} />
+        <StatsGroupTable mode="user" dimName={t('stats.key')} groups={data?.byKey ?? []} />
       </Card>
     </div>
   )

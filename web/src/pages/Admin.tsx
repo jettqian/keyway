@@ -1,7 +1,6 @@
 import React from 'react'
-import { Tabs, Table, Form, Switch, Input, Button, message, Modal, Popconfirm, Tag, Space, Select, InputNumber, Typography, Radio, Tooltip, AutoComplete, Card, DatePicker, Statistic } from 'antd'
+import { Tabs, Table, Form, Switch, Input, Button, message, Modal, Popconfirm, Tag, Space, Select, InputNumber, Typography, Radio, Tooltip, AutoComplete, Card } from 'antd'
 import { SearchOutlined, ReloadOutlined, DownloadOutlined } from '@ant-design/icons'
-import dayjs from 'dayjs'
 import {
   adminUsers,
   adminSetUserStatus,
@@ -28,17 +27,16 @@ import {
   adminStats,
   adminStatsLinks,
 } from '../api'
-import type { User, ModelPricing, PricingSource, Proxy, ChannelTemplate, CatalogModel, StatsResponse, StatsGroup, AdminSettings, LinkStat } from '../api/types'
-import { formatDateTime, fmtInt, fmtTokens, fmtPrice } from '../format'
+import type { User, ModelPricing, PricingSource, Proxy, ChannelTemplate, CatalogModel, AdminSettings } from '../api/types'
+import { formatDateTime, fmtPrice } from '../format'
 import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 import CatalogPrice from '../components/CatalogPrice'
-import LinksTable from '../components/LinksTable'
 import Money from '../components/Money'
 import ModelTags from '../components/ModelTags'
 import SourceTag from '../components/SourceTag'
-import { rangePresets } from './Stats'
-import { useStatsRange } from '../statsRange'
+import { StatsGroupTable, StatsLinksCard, StatsRangePicker, StatsSummaryCard, useStatsQuery } from '../components/StatsView'
+import { emptyTemplateForm, formToTemplateInput, templateToForm } from '../channelForm'
 import { CurrencyToggle } from '../currency'
 
 const UsersTab: React.FC = () => {
@@ -691,31 +689,18 @@ const TemplatesTab: React.FC = () => {
   const openCreate = () => {
     setEditing(null)
     form.resetFields()
-    form.setFieldsValue({ baseUrls: [''], models: [], lineStrategy: 'auto', priorityDefault: 0, allowPublicProxyDefault: false, note: '', enabled: true })
+    form.setFieldsValue(emptyTemplateForm())
     setModalOpen(true)
   }
   const openEdit = (tpl: ChannelTemplate) => {
     setEditing(tpl)
-    form.setFieldsValue({
-      name: tpl.name, baseUrls: tpl.baseUrls, lineStrategy: tpl.lineStrategy,
-      models: tpl.models, modelMapping: Object.entries(tpl.modelMapping).map(([from, to]) => ({ from, to })),
-      priorityDefault: tpl.priorityDefault, allowPublicProxyDefault: tpl.allowPublicProxyDefault,
-      note: tpl.note, enabled: tpl.enabled,
-    })
+    form.setFieldsValue(templateToForm(tpl))
     setModalOpen(true)
   }
   const submit = async () => {
     const v = await form.validateFields()
-    const mapping: Record<string, string> = {}
-    for (const { from, to } of v.modelMapping || []) {
-      if (from && to) mapping[from] = to
-    }
-    const input = {
-      name: v.name, baseUrls: (v.baseUrls as string[]).filter(Boolean),
-      lineStrategy: v.lineStrategy, models: v.models || [], modelMapping: mapping,
-      priorityDefault: v.priorityDefault, allowPublicProxyDefault: v.allowPublicProxyDefault,
-      note: v.note, enabled: v.enabled,
-    }
+    // 模板表单 → 后端入参的映射（modelMapping 行数组折叠等）统一在 channelForm 纯模块
+    const input = formToTemplateInput(v)
     try {
       if (editing) {
         await adminUpdateTemplate(editing.id, input)
@@ -851,89 +836,36 @@ const TemplatesTab: React.FC = () => {
   )
 }
 
+// 全员统计：查询、汇总指标带、分组明细与链路状态复用 StatsView 共享视图，
+// 本 Tab 仅保留管理端独有部分——CSV 导出与全员分组（byUser）布局
 const StatsTab: React.FC = () => {
   const { t } = useI18n()
-  const [range, setRange] = useStatsRange()
-  const [data, setData] = React.useState<StatsResponse | null>(null)
-  const [links, setLinks] = React.useState<LinkStat[]>([])
-  const [loading, setLoading] = React.useState(true)
+  const { range, setRange, loading, data, links, refresh, query } = useStatsQuery((q) =>
+    Promise.all([adminStats(q), adminStatsLinks(q)]).then(([stats, lk]) => ({ stats, links: lk.links })),
+  )
 
-  const refresh = React.useCallback(() => {
-    setLoading(true)
-    const q = { start: range[0].format('YYYY-MM-DD'), end: range[1].format('YYYY-MM-DD') }
-    Promise.all([adminStats(q), adminStatsLinks(q)])
-      .then(([st, lk]) => {
-        setData(st)
-        setLinks(lk.links)
-      })
-      .catch(reportError)
-      .finally(() => setLoading(false))
-  }, [range])
-
-  React.useEffect(refresh, [refresh])
-
-  const groupColumns = (dimName: string) => [
-    { title: dimName, dataIndex: 'dim' },
-    { title: t('admin.requestCount'), dataIndex: 'requests', align: 'right' as const, render: (v: number) => fmtInt(v), sorter: (a: StatsGroup, b: StatsGroup) => a.requests - b.requests },
-    { title: t('admin.inputTokens'), dataIndex: 'promptTokens', align: 'right' as const, render: (v: number) => fmtInt(v), sorter: (a: StatsGroup, b: StatsGroup) => a.promptTokens - b.promptTokens },
-    { title: t('admin.outputTokens'), dataIndex: 'completionTokens', align: 'right' as const, render: (v: number) => fmtInt(v), sorter: (a: StatsGroup, b: StatsGroup) => a.completionTokens - b.completionTokens },
-    { title: t('admin.costEstimate'), dataIndex: 'cost', align: 'right' as const, render: (v: number) => <Money value={v} mode="cost" />, sorter: (a: StatsGroup, b: StatsGroup) => a.cost - b.cost },
-  ]
-
-  const exportUrl = `/api/admin/stats/export?start=${range[0].format('YYYY-MM-DD')}&end=${range[1].format('YYYY-MM-DD')}`
+  const exportUrl = `/api/admin/stats/export?${new URLSearchParams(query).toString()}`
 
   return (
     <div>
       <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-        <DatePicker.RangePicker
-          value={range}
-          onChange={(v) => {
-            if (v && v[0] && v[1]) setRange([v[0], v[1]])
-          }}
-          disabledDate={(d) => d.isAfter(dayjs(), 'day')}
-          presets={rangePresets}
-          allowClear={false}
-        />
+        <StatsRangePicker value={range} onChange={setRange} />
         <Space>
           <CurrencyToggle />
           <Button icon={<ReloadOutlined />} onClick={refresh} loading={loading}>{t('admin.refresh')}</Button>
           <Button icon={<DownloadOutlined />} href={exportUrl}>{t('admin.exportCsv')}</Button>
         </Space>
       </div>
-      <Card loading={loading} style={{ marginBottom: 16 }}>
-        <div className="stat-strip">
-          <div className="stat-cell">
-            <Statistic title={t('admin.requestCount')} value={fmtInt(data?.summary.requests ?? 0)} />
-          </div>
-          <div className="stat-cell">
-            <Statistic title={t('admin.errorRate')} value={data?.summary.errorRate ?? 0} suffix="%" precision={2} />
-          </div>
-          <div className="stat-cell">
-            <Tooltip title={t('admin.tokensSummary', { in: fmtInt(data?.summary.promptTokens ?? 0), out: fmtInt(data?.summary.completionTokens ?? 0) })}>
-              <Statistic title={t('admin.tokensInOut')} value={`${fmtTokens(data?.summary.promptTokens ?? 0)} / ${fmtTokens(data?.summary.completionTokens ?? 0)}`} />
-            </Tooltip>
-          </div>
-          <div className="stat-cell">
-            <Statistic title={t('admin.costEstimate')} value={data?.summary.cost ?? 0} formatter={(v) => <Money value={v as number} mode="cost" big />} />
-            {data?.summary.unpriced ? <span className="stat-note">{t('admin.partiallyUnpriced')}</span> : null}
-          </div>
-        </div>
-      </Card>
+      <StatsSummaryCard mode="admin" summary={data?.summary} loading={loading} />
       <Card title={t('admin.byUser')} loading={loading} style={{ marginBottom: 16 }}>
-        <Table<StatsGroup> rowKey="dim" size="small" scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }} dataSource={data?.byUser ?? []} columns={groupColumns(t('common.user'))} />
+        <StatsGroupTable mode="admin" dimName={t('common.user')} groups={data?.byUser ?? []} paginated />
       </Card>
       <Card title={t('stats.byChannel')} loading={loading} style={{ marginBottom: 16 }}>
-        <Table<StatsGroup> rowKey="dim" size="small" scroll={{ x: 'max-content' }} pagination={{ pageSize: 20, hideOnSinglePage: true }} dataSource={data?.byChannel ?? []} columns={groupColumns(t('stats.channel'))} />
+        <StatsGroupTable mode="admin" dimName={t('stats.channel')} groups={data?.byChannel ?? []} paginated />
       </Card>
-      <Card
-        title={t('stats.links')}
-        loading={loading}
-        style={{ marginBottom: 16 }}
-      >
-        <LinksTable links={links} showOwner />
-      </Card>
+      <StatsLinksCard mode="admin" links={links} loading={loading} />
       <Card title={t('admin.byModel')} loading={loading}>
-        <Table<StatsGroup> rowKey="dim" size="small" scroll={{ x: 'max-content' }} pagination={false} dataSource={data?.byModel ?? []} columns={groupColumns(t('common.model'))} />
+        <StatsGroupTable mode="admin" dimName={t('common.model')} groups={data?.byModel ?? []} />
       </Card>
     </div>
   )

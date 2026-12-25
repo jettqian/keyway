@@ -5,6 +5,7 @@ import { DownloadOutlined, InboxOutlined, ImportOutlined } from '@ant-design/ico
 import { importConfig } from '../api'
 import { ApiError } from '../api/client'
 import type { ConfigImportResult } from '../api/types'
+import { buildImportSummaryRows } from '../backupSummary'
 import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
 
@@ -83,42 +84,11 @@ const BackupModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, o
     }
   }
 
-  // 结果表格：类别 × 新建/复用/草稿/跳过（null = 该类别无此状态，显示 —）
+  // 结果表格：类别 × 新建/复用/草稿/跳过（null = 该类别无此状态，显示 —）；
+  // 行结构映射见 backupSummary 纯模块，此处仅做文案翻译
   const dash = <span className="text-tertiary">—</span>
-  const resultRows: Array<{
-    key: string
-    category: string
-    created: number | null
-    reused: number | null
-    draft: number | null
-    skipped: number | null
-  }> = result
-    ? [
-        {
-          key: 'keys',
-          category: t('backup.rowKeys'),
-          created: result.keysCreated,
-          reused: result.keysReused,
-          draft: null,
-          skipped: result.keysMissing,
-        },
-        {
-          key: 'channels',
-          category: t('backup.rowChannels'),
-          created: result.channelsCreated,
-          reused: result.channelsReused,
-          draft: result.channelsDrafted,
-          skipped: result.channelsSkipped,
-        },
-        {
-          key: 'tokens',
-          category: t('backup.rowTokens'),
-          created: result.tokensCreated,
-          reused: null,
-          draft: null,
-          skipped: result.tokensSkipped,
-        },
-      ]
+  const resultRows = result
+    ? buildImportSummaryRows(result).map((r) => ({ ...r, category: t(r.category) }))
     : []
   const cell = (v: number | null) => (v === null ? dash : v)
   const resultColumns = [

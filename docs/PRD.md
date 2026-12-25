@@ -1,12 +1,27 @@
 # Keyway 需求文档（PRD）
 
-- 版本：v1.6.4
+- 版本：v1.6.5
 - 日期：2026-12-25
 - 状态：M1–M6 全部实现并部署；文档与实现同步
 - 定位：自托管、多租户、纯转发的 AI API 网关。每个用户自带上游 key（BYOK），获得一个
   统一且永久不变的 OpenAI、Anthropic 和 Gemini 接入地址。
 
 > 变更记录：
+> - v1.6.5 **前端第二批 Strong 架构深化（D1+D2+D4+D7，纯重构，全仓 17 个 Strong
+>   候选 100% 收官）**：
+>   ① 统计视图共享深模块 `web/src/components/StatsView.tsx`（`useStatsQuery` +
+>   汇总指标带 + 分组明细表 + 链路状态卡，`mode: 'user' | 'admin'` 声明差异），
+>   用户统计页与管理端 StatsTab 退化为薄调用方；`statsRange.ts` 归口日期区间
+>   序列化/反解/快捷预设，删除 Admin→Stats 页面间 import，两端展示与交互零变化；
+>   ② 渠道字段↔表单↔入参映射收敛为纯模块 `web/src/channelForm.ts`（含
+>   `channelToForm`/`formToChannelInput`/`templateToChannelForm`/
+>   `channelToInput` 与管理端模板侧映射），`Channels.tsx` 五处映射及
+>   `Admin.tsx` 模板表单全部经单一模块，杜绝静默丢字段；
+>   ③ `LinksTable`/`Money`/`BackupModal` 的纯业务规则（健康分级与排序、
+>   USD/CNY 折算精度、导入结果条目映射）分别抽离为 `linksRules.ts` /
+>   `moneyFormat.ts` / `backupSummary.ts` 零 React/antd 依赖纯模块；
+>   新增 5 个 `node:test` 单测文件（38 用例）覆盖上述纯模块核心与边界。
+>   对外界面与行为不变。详见 DESIGN v1.99。
 > - v1.6.4 **前端第一批 Strong 架构深化（D5+D3+D9+D8 尾项，纯重构）**：
 >   ① 错误提示出口收敛：`web/src/errorMessage.ts`（纯函数 `extractErrorMessage`）与
 >   `web/src/reportError.ts`（`reportError`）统一全站失败提示口径，12 个前端文件散落的

@@ -22,7 +22,8 @@ import { PlusOutlined } from '@ant-design/icons'
 import { useParams } from 'react-router-dom'
 import { listChannels, createChannel, updateChannel, deleteChannel, listKeys, testChannel, listCatalogModels, listTemplates, listBreakers, resetBreaker } from '../api'
 import type { ChannelTestResult } from '../api'
-import type { Channel, ChannelInput, ApiKey, CatalogModel, ChannelTemplate, BreakerInfo } from '../api/types'
+import type { Channel, ApiKey, CatalogModel, ChannelTemplate, BreakerInfo } from '../api/types'
+import { channelToForm, channelToInput, emptyChannelForm, formToChannelInput, templateToChannelForm } from '../channelForm'
 import { fmtMs } from '../format'
 import { reportError } from '../reportError'
 import { useI18n } from '../i18n'
@@ -30,26 +31,6 @@ import ModelTags from '../components/ModelTags'
 
 // 后端单组合探测总超时（probe.probeWait，秒）；矩阵并发执行，整体约等于单组合耗时
 const PROBE_WAIT_SECONDS = 30
-
-const emptyInput: ChannelInput = {
-  name: '',
-  type: '',
-  baseUrls: [''],
-  keyIds: [],
-  keyStrategy: 'ordered',
-  lineStrategy: 'auto',
-  allowPublicProxy: false,
-  proxyPolicy: 'auto',
-  models: [],
-  modelMapping: {},
-  forwardMode: 'passthrough',
-  priority: 0,
-  priceMultiplier: 1,
-  pricingMode: 'usd',
-  cnyRatio: 0,
-  isDefault: false,
-  enabled: true,
-}
 
 const ChannelsPage: React.FC = () => {
   const { t } = useI18n()
@@ -105,98 +86,34 @@ const ChannelsPage: React.FC = () => {
     return out
   }, [catalog, channels])
 
+  // 新建：表单默认值统一来自 channelForm 纯模块（初始渲染与 reset 后装载一致）
   const openCreate = () => {
     setEditing(null)
     form.resetFields()
-    form.setFieldsValue(emptyInput)
+    form.setFieldsValue(emptyChannelForm())
     setModalOpen(true)
   }
 
   // 从模板开始：选中即整体重置表单并预填模板配置（密钥留空，保存后与模板解耦）；
-  // 清除选择回到空白新建
+  // 清除选择回到空白新建。字段映射统一在 channelForm.templateToChannelForm
   const applyTemplate = (tplId?: number) => {
     const tpl = tplId ? templates.find((tp) => tp.id === tplId) : undefined
     form.resetFields()
-    if (!tpl) {
-      form.setFieldsValue(emptyInput)
-      return
-    }
-    form.setFieldsValue({
-      fromTemplateId: tpl.id,
-      name: tpl.name,
-      type: '',
-      baseUrls: tpl.baseUrls.length ? tpl.baseUrls : [''],
-      keyIds: [],
-      keyStrategy: 'ordered',
-      lineStrategy: tpl.lineStrategy,
-      allowPublicProxy: tpl.allowPublicProxyDefault,
-      proxyPolicy: 'auto',
-      models: tpl.models,
-      modelMapping: Object.entries(tpl.modelMapping).map(([from, to]) => ({ from, to })),
-      forwardMode: 'passthrough',
-      priority: tpl.priorityDefault,
-      priceMultiplier: 1,
-      pricingMode: 'usd',
-      cnyRatio: 0,
-      isDefault: false,
-      enabled: true,
-    })
+    form.setFieldsValue(tpl ? templateToChannelForm(tpl) : emptyChannelForm())
   }
 
+  // 编辑装载：渠道 → 表单值（可选字段回填默认、代理置空保持原值）
   const openEdit = (c: Channel) => {
     setEditing(c)
-    form.setFieldsValue({
-      name: c.name,
-      type: c.type,
-      baseUrls: c.baseUrls,
-      keyIds: c.keyIds,
-      keyStrategy: c.keyStrategy,
-      lineStrategy: c.lineStrategy,
-      proxyUrl: '',
-      allowPublicProxy: c.allowPublicProxy,
-      proxyPolicy: c.proxyPolicy ?? 'auto',
-      models: c.models,
-      modelMapping: Object.entries(c.modelMapping).map(([from, to]) => ({ from, to })),
-      forwardMode: c.forwardMode ?? 'passthrough',
-      priority: c.priority,
-      priceMultiplier: c.priceMultiplier ?? 1,
-      pricingMode: c.pricingMode ?? 'usd',
-      cnyRatio: c.cnyRatio ?? 0,
-      isDefault: c.isDefault,
-      enabled: c.enabled,
-    })
+    form.setFieldsValue(channelToForm(c))
     setModalOpen(true)
   }
 
   const submit = async () => {
     const v = await form.validateFields()
-    const mapping: Record<string, string> = {}
-    for (const { from, to } of v.modelMapping || []) {
-      if (from && to) mapping[from] = to
-    }
-    const input: ChannelInput = {
-      name: v.name,
-      // 透明转发不需要协议类型；仅跨协议转换时提交所选目标协议
-      type: v.forwardMode === 'convert' ? v.type : '',
-      baseUrls: (v.baseUrls as string[]).filter(Boolean),
-      keyIds: v.keyIds || [],
-      keyStrategy: v.keyStrategy,
-      lineStrategy: v.lineStrategy,
-      proxyUrl: v.proxyUrl || undefined,
-      allowPublicProxy: v.allowPublicProxy,
-      proxyPolicy: v.proxyPolicy || 'auto',
-      models: v.models || [],
-      modelMapping: mapping,
-      forwardMode: v.forwardMode ?? 'passthrough',
-      priority: v.priority,
-      priceMultiplier: v.priceMultiplier || 1,
-      pricingMode: v.pricingMode,
-      cnyRatio: v.cnyRatio || 0,
-      isDefault: v.isDefault,
-      enabled: v.enabled,
-      // 仅新建时有效：来源模板标记（编辑时表单无该字段）
-      fromTemplateId: editing ? undefined : v.fromTemplateId || undefined,
-    }
+    // 表单值 → 后端入参的折叠（modelMapping 行数组、空行 baseUrls、forwardMode
+    // 归零 type 等）统一在 channelForm.formToChannelInput
+    const input = formToChannelInput(v, !!editing)
     try {
       if (editing) {
         await updateChannel(editing.id, input)
@@ -230,28 +147,8 @@ const ChannelsPage: React.FC = () => {
     }
   }
 
-  // 渠道对象 → 更新入参（不传 proxyUrl，后端保持原代理不变）
-  const channelToInput = (c: Channel, overrides: Partial<ChannelInput>): ChannelInput => ({
-    name: c.name,
-    type: c.forwardMode === 'convert' ? c.type : '',
-    baseUrls: c.baseUrls,
-    keyIds: c.keyIds,
-    keyStrategy: c.keyStrategy,
-    lineStrategy: c.lineStrategy,
-    allowPublicProxy: c.allowPublicProxy,
-    proxyPolicy: c.proxyPolicy ?? 'auto',
-    models: Array.isArray(c.models) ? c.models : [],
-    modelMapping: c.modelMapping ?? {},
-    forwardMode: c.forwardMode,
-    priority: c.priority,
-    priceMultiplier: c.priceMultiplier ?? 1,
-    pricingMode: c.pricingMode ?? 'usd',
-    cnyRatio: c.cnyRatio ?? 0,
-    isDefault: c.isDefault,
-    enabled: c.enabled,
-    ...overrides,
-  })
-
+  // 启停等快捷切换：渠道对象 → 更新入参（字段保全 + overrides 覆盖翻转字段），
+  // 不传 proxyUrl，后端保持原代理不变
   const toggleEnabled = async (c: Channel) => {
     try {
       await updateChannel(c.id, channelToInput(c, { enabled: !c.enabled }))
@@ -434,7 +331,7 @@ const ChannelsPage: React.FC = () => {
         width={680}
         destroyOnClose
       >
-        <Form form={form} layout="vertical" initialValues={emptyInput}>
+        <Form form={form} layout="vertical" initialValues={emptyChannelForm()}>
           {!editing ? (
             <Form.Item
               name="fromTemplateId"
